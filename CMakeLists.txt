@@ -1,0 +1,35 @@
+cmake_minimum_required(VERSION 3.20)
+set(CMAKE_OSX_ARCHITECTURES "x86_64" CACHE STRING "Target x86_64")
+project(xe_metal_driver VERSION 0.1.0 LANGUAGES C CXX OBJCXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+enable_testing()
+
+add_compile_options(-Wall -Wextra -Werror)
+
+# Host CLI: prints honest Intel Tiger Lake 8086:9A49 capability profile & parity matrix
+add_executable(nmx_xe_caps_dump tools/nmx_xe_caps_dump.cpp)
+target_include_directories(nmx_xe_caps_dump PRIVATE include)
+
+# Unit tests: UAPI ABI & overflow guards + TGL capabilities
+add_executable(test_uapi_and_caps tests/test_uapi_and_caps.cpp)
+target_include_directories(test_uapi_and_caps PRIVATE include)
+add_test(NAME uapi_and_caps COMMAND test_uapi_and_caps)
+
+# Unit tests: Display v12 HDMI wiring, GMBUS, VBLANK/flip IRQ, EDID RGB sanitizer, PWM backlight
+add_executable(test_display12_core tests/test_display12_core.cpp)
+target_include_directories(test_display12_core PRIVATE include)
+add_test(NAME display12_core COMMAND test_display12_core)
+
+# Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
+if(APPLE)
+  find_library(FW_FOUNDATION Foundation REQUIRED)
+  find_library(FW_METAL Metal REQUIRED)
+  find_library(FW_QUARTZCORE QuartzCore REQUIRED)
+  find_library(FW_IOSURFACE IOSurface REQUIRED)
+  add_executable(test_bridge_logic tests/test_bridge_logic.mm)
+  target_compile_options(test_bridge_logic PRIVATE -fobjc-arc)
+  target_link_libraries(test_bridge_logic PRIVATE ${FW_FOUNDATION} ${FW_METAL} ${FW_QUARTZCORE} ${FW_IOSURFACE})
+  add_test(NAME bridge_logic COMMAND test_bridge_logic)
+endif()
