@@ -35,6 +35,15 @@ add_executable(test_xe_uc tests/test_xe_uc.cpp)
 target_link_libraries(test_xe_uc PRIVATE nmx_xe_client)
 add_test(NAME xe_uc COMMAND test_xe_uc)
 
+# Mesa 26.3 ANV KMD backend adapter (maps anv_kmd_backend semantics -> libnmx_xe_client.a)
+add_library(nmx_xe_anv_glue STATIC mesa_anv/nmx_xe_anv_glue.c)
+target_include_directories(nmx_xe_anv_glue PUBLIC mesa_anv include)
+target_link_libraries(nmx_xe_anv_glue PUBLIC nmx_xe_client)
+
+add_executable(test_anv_glue tests/test_anv_glue.cpp)
+target_link_libraries(test_anv_glue PRIVATE nmx_xe_anv_glue)
+add_test(NAME anv_glue COMMAND test_anv_glue)
+
 # Unit tests: Display v12 HDMI wiring, GMBUS, VBLANK/flip IRQ, EDID RGB sanitizer, PWM backlight
 add_executable(test_display12_core tests/test_display12_core.cpp)
 target_include_directories(test_display12_core PRIVATE include)
