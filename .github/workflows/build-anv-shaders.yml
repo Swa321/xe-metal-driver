@@ -1,0 +1,81 @@
+# Builds Mesa 26.3.0-rc3 (90a959eb) Intel ANV precompiled OpenCL helper shaders
+# on free ubuntu-latest CI so x86_64 macOS laptops can build libvulkan_intel.dylib
+# locally with -Dllvm=disabled (Homebrew dropped x86_64 macOS LLVM bottles).
+name: Build Mesa ANV Precompiled Shaders
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build-anv-shaders.yml"
+
+jobs:
+  precompile-anv-shaders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Install Mesa CLC build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git ca-certificates meson ninja-build pkg-config \
+            bison flex glslang-tools \
+            python3 python3-mako python3-yaml python3-packaging \
+            zlib1g-dev libexpat1-dev libzstd-dev libelf-dev \
+            llvm-dev libclang-dev libllvmspirvlib-dev \
+            libclc-dev libclang-cpp-dev
+          # Install version-matched libclc if present for the runner's default llvm-config.
+          LLVM_VER="$(llvm-config --version | cut -d. -f1)"
+          echo "Detected LLVM major version: ${LLVM_VER}"
+          sudo apt-get install -y --no-install-recommends \
+            "llvm-${LLVM_VER}-dev" \
+            "libclang-${LLVM_VER}-dev" \
+            "libllvmspirvlib-${LLVM_VER}-dev" \
+            "libclc-${LLVM_VER}-dev" || true
+
+      - name: Checkout exact Mesa 26.3.0-rc3 commit (90a959eb)
+        run: |
+          git init mesa
+          git -C mesa remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git -C mesa fetch --depth 1 origin 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
+          git -C mesa checkout --detach FETCH_HEAD
+
+      - name: Configure and build mesa_clc, vtn_bindgen2, and Intel Gen12 shaders
+        run: |
+          meson setup build-clc mesa \
+            -Dbuildtype=release \
+            -Dllvm=enabled \
+            -Dmesa-clc=enabled \
+            -Dinstall-mesa-clc=true \
+            -Dvulkan-drivers=intel \
+            -Dintel-rt=disabled \
+            -Dgallium-drivers= \
+            -Dplatforms= \
+            -Degl=disabled \
+            -Dgbm=disabled \
+            -Dglx=disabled \
+            -Dopengl=false
+          ninja -C build-clc \
+            src/compiler/clc/mesa_clc \
+            src/compiler/spirv/vtn_bindgen2 \
+            src/intel/shaders/float64_spv.h \
+            src/intel/shaders/intel_gfx120_shaders.spv \
+            src/intel/shaders/intel_gfx120_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx120_shaders_binding.h
+
+      - name: Stage artifact and SHA-256 manifest
+        run: |
+          mkdir -p out/intel_shaders
+          cp build-clc/src/intel/shaders/float64_spv.h out/intel_shaders/
+          cp build-clc/src/intel/shaders/intel_gfx120_shaders.spv out/intel_shaders/
+          cp build-clc/src/intel/shaders/intel_gfx120_shaders_binding.cpp out/intel_shaders/
+          cp build-clc/src/intel/shaders/intel_gfx120_shaders_binding.h out/intel_shaders/
+          (cd out/intel_shaders && sha256sum * > SHA256SUMS.txt)
+          cat out/intel_shaders/SHA256SUMS.txt
+
+      - name: Upload precompiled ANV shader artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anv-precomp-shaders-mesa-90a959eb
+          path: out/intel_shaders/
+          retention-days: 90

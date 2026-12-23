@@ -59,6 +59,11 @@ add_executable(test_xe_stress tests/test_xe_stress.cpp)
 target_include_directories(test_xe_stress PRIVATE include)
 add_test(NAME xe_stress COMMAND test_xe_stress)
 
+# Unit tests: zero-copy IOSurface <-> nvmtl_vram_rec bridge table
+add_executable(test_iosurface_bridge tests/test_iosurface_bridge.cpp)
+target_include_directories(test_iosurface_bridge PRIVATE include)
+add_test(NAME iosurface_bridge COMMAND test_iosurface_bridge)
+
 # Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
 if(APPLE)
   find_library(FW_FOUNDATION Foundation REQUIRED)
