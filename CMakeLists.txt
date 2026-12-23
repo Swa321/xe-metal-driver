@@ -17,6 +17,11 @@ add_executable(test_uapi_and_caps tests/test_uapi_and_caps.cpp)
 target_include_directories(test_uapi_and_caps PRIVATE include)
 add_test(NAME uapi_and_caps COMMAND test_uapi_and_caps)
 
+# Unit tests: PPGTT VM interval map, timeline syncobj, and mmap token safety
+add_executable(test_xe_core tests/test_xe_core.cpp)
+target_include_directories(test_xe_core PRIVATE include)
+add_test(NAME xe_core COMMAND test_xe_core)
+
 # Unit tests: Display v12 HDMI wiring, GMBUS, VBLANK/flip IRQ, EDID RGB sanitizer, PWM backlight
 add_executable(test_display12_core tests/test_display12_core.cpp)
 target_include_directories(test_display12_core PRIVATE include)

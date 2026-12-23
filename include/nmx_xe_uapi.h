@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 #define NMX_XE_ABI_MAJOR        1u
-#define NMX_XE_ABI_MINOR        0u
+#define NMX_XE_ABI_MINOR        1u
 #define NMX_XE_VENDOR_INTEL     0x8086u
 #define NMX_XE_DEVICE_TGL_GT2   0x9A49u
 
@@ -136,7 +136,21 @@ struct nmx_xe_bo_create {
     uint32_t vm_id;             // input: 0 for shared/global, else VM ID
     uint32_t handle;            // output: opaque BO handle
     uint32_t reserved;          // must be 0
-    uint64_t mmap_offset;       // output: token for CPU mmap
+    uint64_t mmap_offset;       // output: reserved (0 on XNU; use NMX_XE_IOC_BO_MAP / BO_UNMAP)
+};
+
+struct nmx_xe_bo_map {
+    uint32_t handle;            // input: BO handle owned by caller
+    uint32_t flags;             // input: bit0 = read_only
+    uint64_t offset;            // input: page-aligned byte offset into BO
+    uint64_t length;            // input: page-aligned length, or 0 for (bo_size - offset)
+    uint64_t user_addr;         // output: mapped virtual address in caller task
+};
+
+struct nmx_xe_bo_unmap {
+    uint32_t handle;            // input: BO handle owned by caller
+    uint32_t reserved;          // must be 0
+    uint64_t user_addr;         // input: user_addr returned by NMX_XE_IOC_BO_MAP
 };
 
 struct nmx_xe_bo_destroy {
@@ -171,7 +185,7 @@ struct nmx_xe_exec_queue_create {
     uint16_t engine_class;      // nmx_xe_engine_class
     uint16_t priority;          // nmx_xe_queue_priority
     uint32_t queue_id;          // output
-    uint32_t flags;             // must be 0 in ABI 1.0
+    uint32_t flags;             // must be 0 in ABI 1.1
 };
 
 struct nmx_xe_sync {
@@ -185,7 +199,7 @@ struct nmx_xe_exec {
     uint32_t num_batch_addrs;   // 1..NMX_XE_MAX_BATCHES
     uint64_t batch_addrs_ptr;   // user pointer to uint64_t[num_batch_addrs]
     uint32_t num_syncs;         // <= NMX_XE_MAX_SYNCS
-    uint32_t flags;             // must be 0 in ABI 1.0
+    uint32_t flags;             // must be 0 in ABI 1.1
     uint64_t syncs_ptr;         // user pointer to nmx_xe_sync[num_syncs]
 };
 
@@ -201,6 +215,27 @@ struct nmx_xe_syncobj_wait {
     int64_t  timeout_ns;        // relative ns, 0..NMX_XE_MAX_SYNC_WAIT_NS
     uint32_t signaled;          // output: 1 if signaled before timeout
     uint32_t reserved;          // must be 0
+};
+
+struct nmx_xe_vm_destroy {
+    uint32_t vm_id;
+    uint32_t reserved;          // must be 0
+};
+
+struct nmx_xe_queue_destroy {
+    uint32_t queue_id;
+    uint32_t reserved;          // must be 0
+};
+
+struct nmx_xe_syncobj_destroy {
+    uint32_t handle;
+    uint32_t reserved;          // must be 0
+};
+
+struct nmx_xe_syncobj_signal {
+    uint32_t handle;
+    uint32_t flags;             // must be 0 in ABI 1.1
+    uint64_t value;             // monotonic timeline value (or >= 1 for binary)
 };
 
 // IOSurface zero-copy bridge ABI (replaces nvmtl_nvk_stage_import / nvmtl_nvk_surface_dirty for ANV)
@@ -245,6 +280,8 @@ struct nmx_xe_telemetry {
 // Compile-time ABI layout verification (zero implicit padding)
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_device_info) == 72, "nmx_xe_device_info size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_bo_create) == 32, "nmx_xe_bo_create size");
+NMX_STATIC_ASSERT(sizeof(struct nmx_xe_bo_map) == 32, "nmx_xe_bo_map size");
+NMX_STATIC_ASSERT(sizeof(struct nmx_xe_bo_unmap) == 16, "nmx_xe_bo_unmap size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_bo_destroy) == 8, "nmx_xe_bo_destroy size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_vm_create) == 8, "nmx_xe_vm_create size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_vm_bind_entry) == 32, "nmx_xe_vm_bind_entry size");
@@ -254,6 +291,10 @@ NMX_STATIC_ASSERT(sizeof(struct nmx_xe_sync) == 16, "nmx_xe_sync size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_exec) == 32, "nmx_xe_exec size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_syncobj_create) == 8, "nmx_xe_syncobj_create size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_syncobj_wait) == 32, "nmx_xe_syncobj_wait size");
+NMX_STATIC_ASSERT(sizeof(struct nmx_xe_vm_destroy) == 8, "nmx_xe_vm_destroy size");
+NMX_STATIC_ASSERT(sizeof(struct nmx_xe_queue_destroy) == 8, "nmx_xe_queue_destroy size");
+NMX_STATIC_ASSERT(sizeof(struct nmx_xe_syncobj_destroy) == 8, "nmx_xe_syncobj_destroy size");
+NMX_STATIC_ASSERT(sizeof(struct nmx_xe_syncobj_signal) == 16, "nmx_xe_syncobj_signal size");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_iosurface_import) == 48, "nmx_xe_iosurface_import size");
 NMX_STATIC_ASSERT(offsetof(struct nmx_xe_iosurface_import, modifier) == 32, "modifier offset");
 NMX_STATIC_ASSERT(sizeof(struct nmx_xe_iosurface_dirty) == 24, "nmx_xe_iosurface_dirty size");
@@ -284,6 +325,7 @@ static inline int nmx_xe_validate_vm_bind_entry(const struct nmx_xe_vm_bind_entr
     if (e->bo_offset > UINT64_MAX - e->size_bytes) return -8;
     if (e->op == NMX_XE_VM_BIND_MAP && e->bo_handle == 0) return -9;
     if (e->op == NMX_XE_VM_BIND_UNMAP && (e->bo_handle != 0 || e->bo_offset != 0)) return -10;
+    if (e->op == NMX_XE_VM_BIND_PREFETCH && e->bo_handle == 0) return -11;
     return 0;
 }
 
@@ -293,6 +335,8 @@ static inline int nmx_xe_validate_vm_bind(const struct nmx_xe_vm_bind *req) {
     if (req->num_entries == 0 || req->num_entries > NMX_XE_MAX_BIND_OPS) return -3;
     if (req->entries_ptr == 0) return -4;
     if (req->reserved != 0) return -5;
+    if (req->sync_out_handle == 0 && req->sync_out_value != 0) return -6;
+    if (req->sync_out_handle != 0 && req->sync_out_value == 0) return -7;
     return 0;
 }
 
@@ -319,16 +363,44 @@ static inline int nmx_xe_validate_exec(const struct nmx_xe_exec *req) {
     if (req->batch_addrs_ptr == 0) return -4;
     if (req->num_syncs > NMX_XE_MAX_SYNCS) return -5;
     if (req->num_syncs > 0 && req->syncs_ptr == 0) return -6;
-    if (req->flags != 0) return -7;
+    if (req->num_syncs == 0 && req->syncs_ptr != 0) return -7;
+    if (req->flags != 0) return -8;
     return 0;
 }
 
 static inline int nmx_xe_validate_syncobj_wait(const struct nmx_xe_syncobj_wait *req) {
     if (!req) return -1;
     if (req->handle == 0) return -2;
-    if ((req->flags & ~1u) != 0) return -3;
+    if (req->flags != 0) return -3;  // wait_all reserved until multi-handle wait exists
     if (req->timeout_ns < 0 || req->timeout_ns > NMX_XE_MAX_SYNC_WAIT_NS) return -4;
     if (req->reserved != 0) return -5;
+    return 0;
+}
+
+static inline int nmx_xe_validate_bo_map(const struct nmx_xe_bo_map *req) {
+    if (!req) return -1;
+    if (req->handle == 0) return -2;
+    if ((req->flags & ~1u) != 0) return -3;
+    if ((req->offset & (NMX_XE_PAGE_SIZE - 1u)) != 0) return -4;
+    if ((req->length & (NMX_XE_PAGE_SIZE - 1u)) != 0) return -5;
+    if (req->offset >= NMX_XE_MAX_BO_SIZE) return -6;
+    if (req->length > NMX_XE_MAX_BO_SIZE - req->offset) return -7;
+    return 0;
+}
+
+static inline int nmx_xe_validate_bo_unmap(const struct nmx_xe_bo_unmap *req) {
+    if (!req) return -1;
+    if (req->handle == 0) return -2;
+    if (req->reserved != 0) return -3;
+    if (req->user_addr == 0) return -4;
+    return 0;
+}
+
+static inline int nmx_xe_validate_syncobj_signal(const struct nmx_xe_syncobj_signal *req) {
+    if (!req) return -1;
+    if (req->handle == 0) return -2;
+    if (req->flags != 0) return -3;
+    if (req->value == 0) return -4;
     return 0;
 }
 
@@ -394,6 +466,12 @@ static inline int nmx_xe_validate_iosurface_dirty(const struct nmx_xe_iosurface_
 #define NMX_XE_IOC_IOSURF_IMPORT    _IOWR(NMX_XE_IOCTL_BASE, 0x49, struct nmx_xe_iosurface_import)
 #define NMX_XE_IOC_IOSURF_DIRTY     _IOW (NMX_XE_IOCTL_BASE, 0x4a, struct nmx_xe_iosurface_dirty)
 #define NMX_XE_IOC_TELEMETRY        _IOR (NMX_XE_IOCTL_BASE, 0x4b, struct nmx_xe_telemetry)
+#define NMX_XE_IOC_VM_DESTROY       _IOW (NMX_XE_IOCTL_BASE, 0x4c, struct nmx_xe_vm_destroy)
+#define NMX_XE_IOC_QUEUE_DESTROY    _IOW (NMX_XE_IOCTL_BASE, 0x4d, struct nmx_xe_queue_destroy)
+#define NMX_XE_IOC_SYNCOBJ_DESTROY  _IOW (NMX_XE_IOCTL_BASE, 0x4e, struct nmx_xe_syncobj_destroy)
+#define NMX_XE_IOC_SYNCOBJ_SIGNAL   _IOW (NMX_XE_IOCTL_BASE, 0x4f, struct nmx_xe_syncobj_signal)
+#define NMX_XE_IOC_BO_MAP           _IOWR(NMX_XE_IOCTL_BASE, 0x50, struct nmx_xe_bo_map)
+#define NMX_XE_IOC_BO_UNMAP         _IOW (NMX_XE_IOCTL_BASE, 0x51, struct nmx_xe_bo_unmap)
 #endif
 
 #ifdef __cplusplus
