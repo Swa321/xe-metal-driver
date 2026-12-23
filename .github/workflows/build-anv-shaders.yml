@@ -25,17 +25,41 @@ jobs:
             llvm-22-dev llvm-22-tools clang-22 libclang-22-dev \
             libclang-cpp22-dev libllvmspirvlib-22-dev libclc-22-dev \
             spirv-tools spirv-headers
+          if apt-cache show spirv-tools-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends spirv-tools-dev
+          fi
           if ! pkg-config --exists SPIRV-Tools; then
-            echo "Building SPIRV-Tools from source (Ubuntu 26.04 lacks SPIRV-Tools.pc)"
+            echo "Building minimal SPIRV-Tools (static+opt+link) from source"
             git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools
             git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-tools/external/spirv-headers
             cmake -S /tmp/spirv-tools -B /tmp/spirv-tools/build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DSPIRV_TOOLS_BUILD_STATIC=ON \
               -DSPIRV_WERROR=OFF \
               -DSPIRV_SKIP_TESTS=ON \
               -DSPIRV_SKIP_EXECUTABLES=ON
-            sudo cmake --build /tmp/spirv-tools/build --target install
+            cmake --build /tmp/spirv-tools/build --target SPIRV-Tools-static SPIRV-Tools-opt SPIRV-Tools-link
+            sudo mkdir -p /usr/local/include/spirv-tools /usr/local/lib/pkgconfig
+            sudo cp -r /tmp/spirv-tools/include/spirv-tools/* /usr/local/include/spirv-tools/
+            sudo cp /tmp/spirv-tools/build/source/libSPIRV-Tools.a /usr/local/lib/
+            sudo cp /tmp/spirv-tools/build/source/opt/libSPIRV-Tools-opt.a /usr/local/lib/
+            sudo cp /tmp/spirv-tools/build/source/link/libSPIRV-Tools-link.a /usr/local/lib/
+            VER="$(grep -oE 'SPIRV-Tools [0-9.]+' /tmp/spirv-tools/CHANGES | head -n1 | awk '{print $2}')"
+            VER="${VER:-2026.1.0}"
+            sudo tee /usr/local/lib/pkgconfig/SPIRV-Tools.pc >/dev/null <<EOF
+          prefix=/usr/local
+          exec_prefix=\${prefix}
+          libdir=\${exec_prefix}/lib
+          includedir=\${prefix}/include
+
+          Name: SPIRV-Tools
+          Description: Tools for SPIR-V
+          Version: ${VER}
+          Libs: -L\${libdir} -lSPIRV-Tools-link -lSPIRV-Tools-opt -lSPIRV-Tools
+          Cflags: -I\${includedir}
+          EOF
             sudo ldconfig
             rm -rf /tmp/spirv-tools
           fi
@@ -48,7 +72,7 @@ jobs:
           git -C mesa fetch --depth 1 origin 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
           git -C mesa checkout --detach FETCH_HEAD
 
-      - name: Configure and build mesa_clc, vtn_bindgen2, and Intel Gen12 shaders
+      - name: Configure and build mesa_clc, vtn_bindgen2, and Intel ANV/BLORP shaders
         run: |
           export PATH="/usr/lib/llvm-22/bin:${PATH}"
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:/usr/local/share/pkgconfig:${PKG_CONFIG_PATH:-}"
@@ -69,23 +93,49 @@ jobs:
             src/compiler/clc/mesa_clc \
             src/compiler/spirv/vtn_bindgen2 \
             src/intel/shaders/float64_spv.h \
+            src/intel/blorp/blorp_shaders.spv \
+            src/intel/blorp/blorp_shaders.cpp \
+            src/intel/blorp/blorp_shaders.h \
+            src/intel/shaders/intel_gfx90_shaders.spv \
+            src/intel/shaders/intel_gfx90_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx90_shaders_binding.h \
+            src/intel/shaders/intel_gfx110_shaders.spv \
+            src/intel/shaders/intel_gfx110_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx110_shaders_binding.h \
             src/intel/shaders/intel_gfx120_shaders.spv \
             src/intel/shaders/intel_gfx120_shaders_binding.cpp \
-            src/intel/shaders/intel_gfx120_shaders_binding.h
+            src/intel/shaders/intel_gfx120_shaders_binding.h \
+            src/intel/shaders/intel_gfx125_shaders.spv \
+            src/intel/shaders/intel_gfx125_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx125_shaders_binding.h \
+            src/intel/shaders/intel_gfx200_shaders.spv \
+            src/intel/shaders/intel_gfx200_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx200_shaders_binding.h \
+            src/intel/shaders/intel_gfx300_shaders.spv \
+            src/intel/shaders/intel_gfx300_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx300_shaders_binding.h \
+            src/intel/shaders/intel_gfx350_shaders.spv \
+            src/intel/shaders/intel_gfx350_shaders_binding.cpp \
+            src/intel/shaders/intel_gfx350_shaders_binding.h
 
       - name: Stage artifact and SHA-256 manifest
         run: |
-          mkdir -p out/intel_shaders
+          mkdir -p out/intel_shaders out/intel_blorp
           cp build-clc/src/intel/shaders/float64_spv.h out/intel_shaders/
-          cp build-clc/src/intel/shaders/intel_gfx120_shaders.spv out/intel_shaders/
-          cp build-clc/src/intel/shaders/intel_gfx120_shaders_binding.cpp out/intel_shaders/
-          cp build-clc/src/intel/shaders/intel_gfx120_shaders_binding.h out/intel_shaders/
-          (cd out/intel_shaders && sha256sum * > SHA256SUMS.txt)
-          cat out/intel_shaders/SHA256SUMS.txt
+          for gen in 90 110 120 125 200 300 350; do
+            cp "build-clc/src/intel/shaders/intel_gfx${gen}_shaders.spv" out/intel_shaders/
+            cp "build-clc/src/intel/shaders/intel_gfx${gen}_shaders_binding.cpp" out/intel_shaders/
+            cp "build-clc/src/intel/shaders/intel_gfx${gen}_shaders_binding.h" out/intel_shaders/
+          done
+          cp build-clc/src/intel/blorp/blorp_shaders.spv out/intel_blorp/
+          cp build-clc/src/intel/blorp/blorp_shaders.cpp out/intel_blorp/
+          cp build-clc/src/intel/blorp/blorp_shaders.h out/intel_blorp/
+          (cd out && sha256sum intel_shaders/* intel_blorp/* > SHA256SUMS.txt)
+          cat out/SHA256SUMS.txt
 
       - name: Upload precompiled ANV shader artifact
         uses: actions/upload-artifact@v4
         with:
           name: anv-precomp-shaders-mesa-90a959eb
-          path: out/intel_shaders/
+          path: out/
           retention-days: 90
