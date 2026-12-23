@@ -1,22 +1,22 @@
-// NMIntelXeDRM.cpp — Hardened XNU DRM/render-node kext implementing nmx_xe_uapi.h v1.1 for Intel Tiger Lake (8086:9A49)
+// NMIntelXeDRM.cpp — Hardened XNU DRM + per-client IOUserClient kext (v0.3.0) for Intel Tiger Lake (8086:9A49)
 // Derived from NullMoth's NMDRM / NVRMLegacy pattern (GPL-3.0-only).
 // Sits in its own IOMatchCategory (NMIntelXeDRM) so it NEVER competes with WhateverXe / AppleIntelTGLGraphics.
-// Stage 2 (post-review hardened):
-//   - Atomic gInFlight + gUnloading + gActiveServices unload gate (no gLock UAF; drained through release)
-//   - ClientId = (pid, proc_starttime) blocks PID-reuse hijacking across exiting clients
-//     (Note: true per-fd close teardown on a shared 0666 node requires migrating to IOUserClient in Stage 3.)
-//   - kIOMapUnique per BO_MAP (no shared IOMemoryMap teardown under sibling callers) + matching cache mode on alloc
-//   - Privileged-only NMX_XE_BO_FLAG_SCANOUT (prevents unprivileged contiguous wired memory DoS)
-//   - Module-global gNextGen + sync_waiters prevent cross-device stop()->start() ABA in SYNCOBJ_WAIT
-//   - Small-batch (16) teardown loop keeps XNU kernel stack frames minimal (< 512 B)
-//   - Atomic VM_BIND (heap copyin + per-slot stagedVm + atomic sync_out validation/signal)
-//   - EXEC / IOSURF_IMPORT / IOSURF_DIRTY validate strictly and return ENOTSUP until Stage 3 HW CS submission
+// Stage 4a (post-review hardened):
+//   - NMIntelXeUserClient (IOUserClient, nmx_xe_uc.h) gives each connection its own BO/map/VM/queue/syncobj
+//     state and IOLock, bounded by kMaxUserClients (64) reserved before allocation.
+//   - Retained owning task (task_reference/task_deallocate), clientHasPrivilege(securityID, ...),
+//     IOMemoryDescriptor::withAddressRange(..., fTask) for VM_BIND, and drained fInFlight on clientClose()/stop().
+//   - Global 1536 MiB budget (gGlobalAllocBytes); per-connection 512 MiB cap; scanout contiguous cap 128 MiB.
+//   - Per-slot uc_refs prevents slot reuse while any NMIntelXeUserClient remains attached.
+//   - Keeps cdev (/dev/dri/cardN, /dev/dri/renderDN) for libdrm compatibility; cdevsw.d_mmap stays eno_mmap.
+//   - EXEC / IOSURF_IMPORT / IOSURF_DIRTY validate strictly and return ENOTSUP / kIOReturnUnsupported until HW CS lands.
 // SPDX-License-Identifier: GPL-3.0-only
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMapTypes.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
 #include <kern/kern_types.h>
@@ -37,6 +37,7 @@
 
 #include "nmx_xe_uapi.h"
 #include "nmx_xe_core.h"
+#include "nmx_xe_uc.h"
 
 #define NMXE_LOG(fmt, ...) IOLog("NMIntelXeDRM: " fmt "\n", ##__VA_ARGS__)
 
@@ -68,23 +69,26 @@ static_assert(NMX_XE_MAX_BO_SIZE <= (vm_size_t)-1, "BO size fits vm_size_t");
 // --- sysctl: debug.nmxaccel_primary (default 0; gate for ANV WindowServer primary mode) ---
 static int gNmxPrimary = 0;
 SYSCTL_INT(_debug, OID_AUTO, nmxaccel_primary, CTLFLAG_RD | CTLFLAG_LOCKED, &gNmxPrimary, 0,
-           "1 when NMIntelXeDRM owns WindowServer primary scanout (0 until Phase 2/3 complete)");
+           "1 when NMIntelXeDRM owns WindowServer primary scanout (0 until Stage 4b/4c complete)");
 static bool gSysctlRegistered = false;
 
 static constexpr int kMaxDevices = 4;
 static constexpr int kRenderMinorBase = 128;
 static constexpr int kMaxBOs = 256;
 static constexpr int kMaxMaps = 128;
+static constexpr int kMaxClientBOs = 128;
+static constexpr int kMaxClientMaps = 128;
+static constexpr uint32_t kMaxUserClients = 64;  // admission cap reserved before allocating ClientState
 static constexpr int kMaxHandles = 64;
 static constexpr int kReleaseBatch = 16;   // keeps XNU kernel stack frames small (< 512 B)
 static constexpr uint64_t kDefaultSysmemBudget = 1536ull * 1024ull * 1024ull;  // 8 GB-safe ceiling
-static constexpr uint64_t kPerClientBudget = 512ull * 1024ull * 1024ull;       // prevents single-client OOM
+static constexpr uint64_t kPerClientBudget = 512ull * 1024ull * 1024ull;       // per-connection / cdev-PID cap
+static constexpr uint64_t kMaxScanoutBytes = 128ull * 1024ull * 1024ull;       // contiguous wired scanout cap
 
 static const char kDriverName[] = "nmx_xe";
 static const char kDriverDate[] = "20261223";
-static const char kDriverDesc[] = "Intel Xe-LP Tiger Lake XNU DRM (Stage 2 UAPI v1.1)";
+static const char kDriverDesc[] = "Intel Xe-LP Tiger Lake XNU DRM + IOUserClient (v0.3.0)";
 
-// Non-reusable client identity preventing PID-reuse hijacking across exiting processes.
 struct ClientId {
     uint32_t pid;
     int64_t  start_sec;
@@ -106,19 +110,19 @@ static bool getCallerId(struct proc *p, ClientId *out) {
 
 struct BOEntry {
     bool used;
-    bool reserved;          // true while withOptions() runs outside gLock
-    uint32_t handle;        // 0 while reserved or free
+    bool reserved;
+    uint32_t handle;
     uint32_t flags;
-    uint32_t vm_id;         // 0 = global/shared, else bound to this VM
+    uint32_t vm_id;
     ClientId owner;
-    uint64_t gen;           // module-global unique reservation token
+    uint64_t gen;
     uint64_t size_bytes;
     IOBufferMemoryDescriptor *mem;
 };
 
 struct BOMapEntry {
     bool used;
-    bool reserved;          // true while createMappingInTask() runs outside gLock
+    bool reserved;
     uint32_t bo_handle;
     ClientId owner;
     uint64_t bo_gen;
@@ -130,11 +134,11 @@ struct BOMapEntry {
 struct HandleEntry {
     bool used;
     uint32_t id;
-    uint32_t extra;         // vm: flags, queue: engine_class, syncobj: init flags
-    uint32_t vm_id;         // queue: bound vm_id (prevents dangling VM_DESTROY)
-    uint32_t priority;      // queue: NMX_XE_PRIO_*
+    uint32_t extra;
+    uint32_t vm_id;
+    uint32_t priority;
     ClientId owner;
-    uint64_t gen;           // module-global ABA guard for threads sleeping in SYNCOBJ_WAIT
+    uint64_t gen;
 };
 
 struct XeSlot {
@@ -150,8 +154,9 @@ struct XeSlot {
     uint32_t next_vm_id;
     uint32_t next_queue_id;
     uint32_t next_sync_id;
-    uint32_t open_refs;     // refcounted across cardN + renderDN opens
-    uint32_t sync_waiters;  // threads currently blocked in SYNCOBJ_WAIT on this slot
+    uint32_t open_refs;
+    uint32_t uc_refs;      // active NMIntelXeUserClient connections attached to this slot
+    uint32_t sync_waiters;
     BOEntry bos[kMaxBOs];
     BOMapEntry maps[kMaxMaps];
     HandleEntry vms[kMaxHandles];
@@ -159,7 +164,7 @@ struct XeSlot {
     HandleEntry syncobjs[kMaxHandles];
     xe::core::TimelineSyncState syncStates[kMaxHandles];
     xe::core::VmIntervalTable vmTable;
-    xe::core::VmIntervalTable *stagedVm;  // single per-slot heap buffer for atomic VM_BIND
+    xe::core::VmIntervalTable *stagedVm;
 };
 
 static XeSlot gSlots[kMaxDevices];
@@ -169,7 +174,9 @@ static int gMajor = -1;
 static volatile uint32_t gInFlight = 0;
 static volatile uint32_t gUnloading = 0;
 static uint32_t gActiveServices = 0;
-static uint64_t gNextGen = 1;  // module-global, never reset by slot bzero()
+static uint32_t gActiveUserClients = 0;
+static uint64_t gGlobalAllocBytes = 0;
+static uint64_t gNextGen = 1;
 
 static int openIndex(int minor) { return minor >= kRenderMinorBase ? kMaxDevices + (minor - kRenderMinorBase) : minor; }
 static int slotForMinor(int minor) {
@@ -177,7 +184,6 @@ static int slotForMinor(int minor) {
     return (minor >= 0 && minor < kMaxDevices) ? minor : -1;
 }
 
-// Atomic entry/exit bracketing EVERY cdevsw callback BEFORE touching gLock.
 static bool enterCdevCall() {
     __atomic_fetch_add(&gInFlight, 1u, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&gUnloading, __ATOMIC_SEQ_CST) != 0 || !gLock) {
@@ -197,20 +203,44 @@ static uint64_t nextGenLocked() {
     return g;
 }
 
+static uint64_t nextGenGlobal() {
+    return __atomic_add_fetch(&gNextGen, 1ull, __ATOMIC_SEQ_CST);
+}
+
+static bool reserveGlobalBytes(uint64_t bytes) {
+    if (!gLock) return false;
+    bool ok = false;
+    IOLockLock(gLock);
+    if (gGlobalAllocBytes <= kDefaultSysmemBudget && bytes <= kDefaultSysmemBudget - gGlobalAllocBytes) {
+        gGlobalAllocBytes += bytes;
+        ok = true;
+    }
+    IOLockUnlock(gLock);
+    return ok;
+}
+
+static void releaseGlobalBytes(uint64_t bytes) {
+    if (!gLock || bytes == 0) return;
+    IOLockLock(gLock);
+    if (gGlobalAllocBytes >= bytes) gGlobalAllocBytes -= bytes;
+    else gGlobalAllocBytes = 0;
+    IOLockUnlock(gLock);
+}
+
 static bool hasHandleId(const HandleEntry *arr, uint32_t id) {
     for (int i = 0; i < kMaxHandles; i++) if (arr[i].used && arr[i].id == id) return true;
     return false;
 }
 
-static bool hasBOHandle(const BOEntry *arr, uint32_t h) {
-    for (int i = 0; i < kMaxBOs; i++) if (arr[i].used && !arr[i].reserved && arr[i].handle == h) return true;
+static bool hasBOHandle(const BOEntry *arr, int count, uint32_t h) {
+    for (int i = 0; i < count; i++) if (arr[i].used && !arr[i].reserved && arr[i].handle == h) return true;
     return false;
 }
 
-static uint32_t allocUniqueBOIdLocked(XeSlot &sl) {
+static uint32_t allocUniqueBOIdLocked(uint32_t &counter, const BOEntry *arr, int count) {
     for (int attempt = 0; attempt < 1024; attempt++) {
-        uint32_t id = ++sl.next_bo_id;
-        if (id != 0 && !hasBOHandle(sl.bos, id)) return id;
+        uint32_t id = ++counter;
+        if (id != 0 && !hasBOHandle(arr, count, id)) return id;
     }
     return 0;
 }
@@ -231,10 +261,10 @@ static uint64_t allocBytesForClientLocked(const XeSlot &sl, const ClientId &cid)
     return sum;
 }
 
-static int findBOIndexLocked(const XeSlot &sl, uint32_t bo_handle) {
+static int findBOIndexIn(const BOEntry *arr, int count, uint32_t bo_handle) {
     if (bo_handle == 0) return -1;
-    for (int i = 0; i < kMaxBOs; i++) {
-        if (sl.bos[i].used && !sl.bos[i].reserved && sl.bos[i].handle == bo_handle) return i;
+    for (int i = 0; i < count; i++) {
+        if (arr[i].used && !arr[i].reserved && arr[i].handle == bo_handle) return i;
     }
     return -1;
 }
@@ -247,76 +277,121 @@ static int findHandleIndexLocked(const HandleEntry *arr, uint32_t id) {
     return -1;
 }
 
-static bool vmReferencedByQueueLocked(const XeSlot &sl, uint32_t vm_id) {
+static bool vmReferencedByQueueLocked(const HandleEntry *queues, uint32_t vm_id) {
     for (int i = 0; i < kMaxHandles; i++) {
-        if (sl.queues[i].used && sl.queues[i].vm_id == vm_id) return true;
+        if (queues[i].used && queues[i].vm_id == vm_id) return true;
     }
     return false;
 }
 
 static bool hasLiveReservationLocked(const XeSlot &sl) {
-    if (sl.sync_waiters > 0) return true;
+    if (sl.sync_waiters > 0 || sl.uc_refs > 0) return true;
     for (int i = 0; i < kMaxBOs; i++) if (sl.bos[i].used) return true;
     for (int i = 0; i < kMaxMaps; i++) if (sl.maps[i].used) return true;
     return false;
 }
 
-static void clearBOEntryLocked(BOEntry &e) {
-    e = {};
-}
-
-static void clearMapEntryLocked(BOMapEntry &m) {
-    m = {};
-}
-
-static void wakeAllSyncobjsLocked(XeSlot &sl) {
-    for (int i = 0; i < kMaxHandles; i++) {
-        if (sl.syncobjs[i].used) {
-            IOLockWakeup(gLock, &sl.syncobjs[i], false);
-        }
-    }
-}
-
 static void releaseBatch(IOMemoryMap **maps, int mapCount, IOBufferMemoryDescriptor **bos, int boCount) {
     for (int i = 0; i < mapCount; i++) {
-        if (maps[i]) maps[i]->release();  // kIOMapUnique: releasing drops the sole ref and unmaps safely
+        if (maps[i]) maps[i]->release();  // kIOMapUnique: sole ref drop unmaps safely
     }
     for (int i = 0; i < boCount; i++) {
         if (bos[i]) bos[i]->release();
     }
 }
 
-// Drains up to kReleaseBatch non-reserved maps for a BO (or all when bo_handle == 0).
-static int detachMapsBatchLocked(XeSlot &sl, uint32_t bo_handle, uint64_t bo_gen, IOMemoryMap **outMaps, int maxOut) {
+static int detachMapsBatchIn(BOMapEntry *arr, int mapMax, uint32_t bo_handle, uint64_t bo_gen,
+                             IOMemoryMap **outMaps, int maxOut) {
     int count = 0;
-    for (int i = 0; i < kMaxMaps && count < maxOut; i++) {
-        BOMapEntry &m = sl.maps[i];
+    for (int i = 0; i < mapMax && count < maxOut; i++) {
+        BOMapEntry &m = arr[i];
         if (!m.used || m.reserved) continue;
         if (bo_handle != 0 && (m.bo_handle != bo_handle || m.bo_gen != bo_gen)) continue;
         if (m.map) outMaps[count++] = m.map;
-        clearMapEntryLocked(m);
+        m = {};
     }
     return count;
 }
 
-// Drains all non-reserved maps and BOs in small stack batches (releases strictly outside gLock).
+static void wakeAllSyncobjsLocked(IOLock *lock, HandleEntry *syncobjs) {
+    for (int i = 0; i < kMaxHandles; i++) {
+        if (syncobjs[i].used) IOLockWakeup(lock, &syncobjs[i], false);
+    }
+}
+
+static void fillDeviceInfo(const nm_drm_pciinfo &pci, struct nmx_xe_device_info *info) {
+    bzero(info, sizeof(*info));
+    info->abi_major = NMX_XE_ABI_MAJOR;
+    info->abi_minor = NMX_XE_ABI_MINOR;
+    info->vendor_id = pci.vendor_id;
+    info->device_id = pci.device_id;
+    info->subvendor_id = pci.subvendor_id;
+    info->subdevice_id = pci.subdevice_id;
+    info->revision_id = pci.revision_id;
+    info->display_ver = 12;
+    info->gt_type = 2;
+    info->eu_count = 96;
+    info->flags = 0;
+    info->total_stolen_bytes = 60ull * 1024ull * 1024ull;
+    info->usable_sysmem_bytes = kDefaultSysmemBudget;
+    info->ppgtt_size_bytes = NMX_XE_PPGTT_LIMIT;
+    info->engine_mask = (1u << NMX_XE_ENGINE_RENDER) |
+                        (1u << NMX_XE_ENGINE_COPY) |
+                        (1u << NMX_XE_ENGINE_VDECODE) |
+                        (1u << NMX_XE_ENGINE_VIDEO_ENHANCE);
+    info->max_display_heads = 3;
+    info->min_freq_mhz = 100;
+    info->max_freq_mhz = 1300;
+    info->timestamp_freq_hz = 19200000ull;
+}
+
+static IOOptionBits cacheModeForBO(uint32_t boFlags) {
+    if (boFlags & NMX_XE_BO_FLAG_WC) return kIOMapWriteCombineCache;
+    if (boFlags & NMX_XE_BO_FLAG_CACHED) return kIOMapCopybackCache;
+    return kIOMapDefaultCache;
+}
+
+static IOOptionBits mapOptionsForBO(uint32_t boFlags, uint32_t mapFlags) {
+    IOOptionBits opts = kIOMapAnywhere | kIOMapUnique | cacheModeForBO(boFlags);
+    if (mapFlags & 1u) opts |= kIOMapReadOnly;
+    return opts;
+}
+
+static IOReturn errnoToIORet(int err) {
+    switch (err) {
+        case 0:       return kIOReturnSuccess;
+        case EINVAL:  return kIOReturnBadArgument;
+        case ENOMEM:  return kIOReturnNoMemory;
+        case ENOSPC:  return kIOReturnNoSpace;
+        case ENOENT:  return kIOReturnNotFound;
+        case EPERM:   return kIOReturnNotPermitted;
+        case EBUSY:   return kIOReturnBusy;
+        case EINTR:   return kIOReturnAborted;
+        case ENOTSUP: return kIOReturnUnsupported;
+        case ENXIO:   return kIOReturnNotAttached;
+        default:      return kIOReturnError;
+    }
+}
+
 static void drainSlotLockedAndUnlock(int s, bool finalizeSlot) {
     for (;;) {
         IOMemoryMap *maps[kReleaseBatch];
-        int mc = detachMapsBatchLocked(gSlots[s], 0, 0, maps, kReleaseBatch);
+        int mc = detachMapsBatchIn(gSlots[s].maps, kMaxMaps, 0, 0, maps, kReleaseBatch);
         if (mc == 0) break;
         IOLockUnlock(gLock);
         releaseBatch(maps, mc, nullptr, 0);
         IOLockLock(gLock);
     }
+    uint64_t freedBytes = 0;
     for (;;) {
         IOBufferMemoryDescriptor *bos[kReleaseBatch];
         int bc = 0;
         for (int i = 0; i < kMaxBOs && bc < kReleaseBatch; i++) {
             BOEntry &e = gSlots[s].bos[i];
             if (e.used && !e.reserved) {
+                freedBytes += e.size_bytes;
                 if (e.mem) bos[bc++] = e.mem;
-                clearBOEntryLocked(e);
+                e = {};
             }
         }
         if (bc == 0) break;
@@ -324,12 +399,15 @@ static void drainSlotLockedAndUnlock(int s, bool finalizeSlot) {
         releaseBatch(nullptr, 0, bos, bc);
         IOLockLock(gLock);
     }
+    if (gGlobalAllocBytes >= freedBytes) gGlobalAllocBytes -= freedBytes;
+    else gGlobalAllocBytes = 0;
+
     XeSlot &sl = gSlots[s];
     uint64_t remaining = 0;
     for (int i = 0; i < kMaxBOs; i++) if (sl.bos[i].used) remaining += sl.bos[i].size_bytes;
     sl.alloc_bytes = remaining;
     sl.vmTable.clear();
-    wakeAllSyncobjsLocked(sl);
+    wakeAllSyncobjsLocked(gLock, sl.syncobjs);
     for (int i = 0; i < kMaxHandles; i++) {
         sl.vms[i] = {};
         sl.queues[i] = {};
@@ -373,12 +451,8 @@ static int nmx_close(dev_t dev, int flags, int devtype, struct proc *p) {
     int oi = openIndex(m);
     if (gMinorOpen[oi] > 0) gMinorOpen[oi]--;
     gSlots[s].open_refs = countOpenMinorsLocked(s);
-    if (gSlots[s].open_refs == 0) {
-        // Keeps gInFlight elevated across ALL detached map/BO releases!
-        drainSlotLockedAndUnlock(s, true);
-    } else {
-        IOLockUnlock(gLock);
-    }
+    if (gSlots[s].open_refs == 0) drainSlotLockedAndUnlock(s, true);
+    else IOLockUnlock(gLock);
     leaveCdevCall();
     return 0;
 }
@@ -389,18 +463,6 @@ static int copyString(const char *s, uint64_t *len, uint64_t uaddr) {
     if (uaddr && *len) err = copyout(s, (user_addr_t)uaddr, (size_t)(*len < n ? *len : n));
     if (!err) *len = n;
     return err;
-}
-
-static IOOptionBits cacheModeForBO(uint32_t boFlags) {
-    if (boFlags & NMX_XE_BO_FLAG_WC) return kIOMapWriteCombineCache;
-    if (boFlags & NMX_XE_BO_FLAG_CACHED) return kIOMapCopybackCache;
-    return kIOMapDefaultCache;
-}
-
-static IOOptionBits mapOptionsForBO(uint32_t boFlags, uint32_t mapFlags) {
-    IOOptionBits opts = kIOMapAnywhere | kIOMapUnique | cacheModeForBO(boFlags);
-    if (mapFlags & 1u) opts |= kIOMapReadOnly;
-    return opts;
 }
 
 static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
@@ -440,42 +502,16 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         return 0;
 
     case NMX_XE_IOC_DEVICE_INFO: {
-        // Static Tiger Lake GT2 (8086:9A49) profile in Stage 2; runtime MMIO/fuse probing arrives in Stage 3.
-        auto *info = (struct nmx_xe_device_info *)data;
-        bzero(info, sizeof(*info));
-        info->abi_major = NMX_XE_ABI_MAJOR;
-        info->abi_minor = NMX_XE_ABI_MINOR;
-        info->vendor_id = pci.vendor_id;
-        info->device_id = pci.device_id;
-        info->subvendor_id = pci.subvendor_id;
-        info->subdevice_id = pci.subdevice_id;
-        info->revision_id = pci.revision_id;
-        info->display_ver = 12;
-        info->gt_type = 2;
-        info->eu_count = 96;
-        info->flags = 0;
-        info->total_stolen_bytes = 60ull * 1024ull * 1024ull;
-        info->usable_sysmem_bytes = kDefaultSysmemBudget;
-        info->ppgtt_size_bytes = NMX_XE_PPGTT_LIMIT;
-        info->engine_mask = (1u << NMX_XE_ENGINE_RENDER) |
-                            (1u << NMX_XE_ENGINE_COPY) |
-                            (1u << NMX_XE_ENGINE_VDECODE) |
-                            (1u << NMX_XE_ENGINE_VIDEO_ENHANCE);
-        info->max_display_heads = 3;
-        info->min_freq_mhz = 100;
-        info->max_freq_mhz = 1300;
-        info->timestamp_freq_hz = 19200000ull;
+        fillDeviceInfo(pci, (struct nmx_xe_device_info *)data);
         return 0;
     }
 
     case NMX_XE_IOC_BO_CREATE: {
         auto *req = (struct nmx_xe_bo_create *)data;
         if (nmx_xe_validate_bo_create(req) != 0) return EINVAL;
-        // Restrict physically contiguous wired scanout allocations to privileged callers.
         if ((req->flags & NMX_XE_BO_FLAG_SCANOUT) && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
         const uint64_t reqSize = req->size_bytes;
 
-        // Match cache mode on allocation AND mapping to prevent x86_64 cache-attribute aliasing.
         IOOptionBits opts = kIODirectionInOut | kIOMemoryPageable | cacheModeForBO(req->flags);
         if (req->flags & NMX_XE_BO_FLAG_SCANOUT) {
             opts = kIODirectionInOut | kIOMemoryPhysicallyContiguous | cacheModeForBO(req->flags);
@@ -488,8 +524,8 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             if (vmIdx < 0) { IOLockUnlock(gLock); return ENOENT; }
             if (!gSlots[s].vms[vmIdx].owner.sameAs(caller)) { IOLockUnlock(gLock); return EPERM; }
         }
-        bool overGlobal = (gSlots[s].alloc_bytes >= gSlots[s].budget_bytes) ||
-                          (reqSize > gSlots[s].budget_bytes - gSlots[s].alloc_bytes);
+        bool overGlobal = (gGlobalAllocBytes >= kDefaultSysmemBudget) ||
+                          (reqSize > kDefaultSysmemBudget - gGlobalAllocBytes);
         uint64_t clientUsed = allocBytesForClientLocked(gSlots[s], caller);
         bool overClient = (clientUsed >= kPerClientBudget) || (reqSize > kPerClientBudget - clientUsed);
         int idx = -1;
@@ -497,16 +533,9 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         uint64_t myGen = 0;
         if (idx >= 0 && !overGlobal && !overClient) {
             myGen = nextGenLocked();
-            gSlots[s].bos[idx].used = true;
-            gSlots[s].bos[idx].reserved = true;
-            gSlots[s].bos[idx].handle = 0;
-            gSlots[s].bos[idx].flags = req->flags;
-            gSlots[s].bos[idx].vm_id = req->vm_id;
-            gSlots[s].bos[idx].owner = caller;
-            gSlots[s].bos[idx].gen = myGen;
-            gSlots[s].bos[idx].size_bytes = reqSize;
-            gSlots[s].bos[idx].mem = nullptr;
+            gSlots[s].bos[idx] = { true, true, 0, req->flags, req->vm_id, caller, myGen, reqSize, nullptr };
             gSlots[s].alloc_bytes += reqSize;
+            gGlobalAllocBytes += reqSize;
         }
         IOLockUnlock(gLock);
         if (idx < 0 || overGlobal || overClient) return ENOMEM;
@@ -521,9 +550,9 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         bool ownsSlot = e.used && e.reserved && e.gen == myGen;
         if (!mem || !ownsSlot || gSlots[s].gone || gSlots[s].open_refs == 0) {
             if (ownsSlot) {
-                if (gSlots[s].alloc_bytes >= reqSize) gSlots[s].alloc_bytes -= reqSize;
-                else gSlots[s].alloc_bytes = 0;
-                clearBOEntryLocked(e);
+                gSlots[s].alloc_bytes = (gSlots[s].alloc_bytes >= reqSize) ? (gSlots[s].alloc_bytes - reqSize) : 0;
+                gGlobalAllocBytes = (gGlobalAllocBytes >= reqSize) ? (gGlobalAllocBytes - reqSize) : 0;
+                e = {};
             }
             if (gSlots[s].gone && gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
                 stagedToFree = gSlots[s].stagedVm;
@@ -532,18 +561,15 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             }
             retErr = !mem ? ENOMEM : ENXIO;
         } else {
-            uint32_t h = allocUniqueBOIdLocked(gSlots[s]);
+            uint32_t h = allocUniqueBOIdLocked(gSlots[s].next_bo_id, gSlots[s].bos, kMaxBOs);
             if (h == 0) {
-                if (gSlots[s].alloc_bytes >= reqSize) gSlots[s].alloc_bytes -= reqSize;
-                else gSlots[s].alloc_bytes = 0;
-                clearBOEntryLocked(e);
+                gSlots[s].alloc_bytes = (gSlots[s].alloc_bytes >= reqSize) ? (gSlots[s].alloc_bytes - reqSize) : 0;
+                gGlobalAllocBytes = (gGlobalAllocBytes >= reqSize) ? (gGlobalAllocBytes - reqSize) : 0;
+                e = {};
                 retErr = ENOSPC;
             } else {
-                e.reserved = false;
-                e.handle = h;
-                e.mem = mem;
-                req->handle = h;
-                req->mmap_offset = 0;  // Honest: XNU maps via NMX_XE_IOC_BO_MAP, not cdevsw.d_mmap
+                e.reserved = false; e.handle = h; e.mem = mem;
+                req->handle = h; req->mmap_offset = 0;
                 keepMem = true;
             }
         }
@@ -556,33 +582,24 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
     case NMX_XE_IOC_BO_MAP: {
         auto *req = (struct nmx_xe_bo_map *)data;
         if (nmx_xe_validate_bo_map(req) != 0) return EINVAL;
-
         IOBufferMemoryDescriptor *mem = nullptr;
         uint64_t boGen = 0, mapGen = 0, mapLen = 0;
         uint32_t boFlags = 0;
-        int mapIdx = -1;
-        int err = 0;
-
+        int mapIdx = -1, err = 0;
         IOLockLock(gLock);
         if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
-        int boIdx = findBOIndexLocked(gSlots[s], req->handle);
+        int boIdx = findBOIndexIn(gSlots[s].bos, kMaxBOs, req->handle);
         if (boIdx < 0) { IOLockUnlock(gLock); return ENOENT; }
         BOEntry &bo = gSlots[s].bos[boIdx];
         if (!bo.owner.sameAs(caller)) { IOLockUnlock(gLock); return EPERM; }
         if (!bo.mem || req->offset >= bo.size_bytes || req->length > bo.size_bytes - req->offset) {
-            IOLockUnlock(gLock);
-            return EINVAL;
+            IOLockUnlock(gLock); return EINVAL;
         }
-        for (int i = 0; i < kMaxMaps; i++) {
-            if (!gSlots[s].maps[i].used) { mapIdx = i; break; }
-        }
+        for (int i = 0; i < kMaxMaps; i++) if (!gSlots[s].maps[i].used) { mapIdx = i; break; }
         if (mapIdx < 0) { IOLockUnlock(gLock); return ENOMEM; }
-
-        boGen = bo.gen;
-        boFlags = bo.flags;
+        boGen = bo.gen; boFlags = bo.flags;
         mapLen = req->length ? req->length : (bo.size_bytes - req->offset);
-        mem = bo.mem;
-        mem->retain();
+        mem = bo.mem; mem->retain();
         mapGen = nextGenLocked();
         gSlots[s].maps[mapIdx] = { true, true, req->handle, caller, boGen, mapGen, 0, nullptr };
         IOLockUnlock(gLock);
@@ -592,30 +609,23 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             (IOByteCount)req->offset, (IOByteCount)mapLen);
         bool keepMap = false;
         xe::core::VmIntervalTable *stagedToFree = nullptr;
-
         IOLockLock(gLock);
         BOMapEntry &m = gSlots[s].maps[mapIdx];
         bool ownsMapSlot = m.used && m.reserved && m.map_gen == mapGen;
-        int liveBoIdx = findBOIndexLocked(gSlots[s], req->handle);
+        int liveBoIdx = findBOIndexIn(gSlots[s].bos, kMaxBOs, req->handle);
         bool boStillAlive = (liveBoIdx >= 0 && gSlots[s].bos[liveBoIdx].gen == boGen &&
                              gSlots[s].bos[liveBoIdx].owner.sameAs(caller));
         if (!umap || !ownsMapSlot || !boStillAlive || gSlots[s].gone || gSlots[s].open_refs == 0) {
-            if (ownsMapSlot) clearMapEntryLocked(m);
+            if (ownsMapSlot) m = {};
             if (gSlots[s].gone && gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
-                stagedToFree = gSlots[s].stagedVm;
-                gSlots[s].stagedVm = nullptr;
-                gSlots[s].used = false;
+                stagedToFree = gSlots[s].stagedVm; gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
             }
             err = !umap ? ENOMEM : (gSlots[s].gone ? ENXIO : ENOENT);
         } else {
-            m.reserved = false;
-            m.user_addr = (uint64_t)umap->getAddress();
-            m.map = umap;
-            req->user_addr = m.user_addr;
-            keepMap = true;
+            m.reserved = false; m.user_addr = (uint64_t)umap->getAddress(); m.map = umap;
+            req->user_addr = m.user_addr; keepMap = true;
         }
         IOLockUnlock(gLock);
-
         if (umap && !keepMap) umap->release();
         mem->release();
         if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
@@ -633,10 +643,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             BOMapEntry &m = gSlots[s].maps[i];
             if (m.used && !m.reserved && m.bo_handle == req->handle && m.user_addr == req->user_addr) {
                 if (!m.owner.sameAs(caller)) { err = EPERM; break; }
-                toRelease = m.map;
-                clearMapEntryLocked(m);
-                err = 0;
-                break;
+                toRelease = m.map; m = {}; err = 0; break;
             }
         }
         IOLockUnlock(gLock);
@@ -652,23 +659,22 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         int err = ENOENT;
         IOLockLock(gLock);
         if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
-        int idx = findBOIndexLocked(gSlots[s], req->handle);
+        int idx = findBOIndexIn(gSlots[s].bos, kMaxBOs, req->handle);
         if (idx >= 0) {
             BOEntry &e = gSlots[s].bos[idx];
-            if (!e.owner.sameAs(caller)) {
-                err = EPERM;
-            } else {
+            if (!e.owner.sameAs(caller)) err = EPERM;
+            else {
                 boGen = e.gen;
                 gSlots[s].vmTable.removeAllForBO(e.handle);
                 boToRelease = e.mem;
-                if (gSlots[s].alloc_bytes >= e.size_bytes) gSlots[s].alloc_bytes -= e.size_bytes;
-                else gSlots[s].alloc_bytes = 0;
-                clearBOEntryLocked(e);
+                uint64_t sz = e.size_bytes;
+                gSlots[s].alloc_bytes = (gSlots[s].alloc_bytes >= sz) ? (gSlots[s].alloc_bytes - sz) : 0;
+                gGlobalAllocBytes = (gGlobalAllocBytes >= sz) ? (gGlobalAllocBytes - sz) : 0;
+                e = {};
                 err = 0;
-                // Drain maps in small batches outside gLock before releasing BO descriptor.
                 for (;;) {
                     IOMemoryMap *maps[kReleaseBatch];
-                    int mc = detachMapsBatchLocked(gSlots[s], req->handle, boGen, maps, kReleaseBatch);
+                    int mc = detachMapsBatchIn(gSlots[s].maps, kMaxMaps, req->handle, boGen, maps, kReleaseBatch);
                     if (mc == 0) break;
                     IOLockUnlock(gLock);
                     releaseBatch(maps, mc, nullptr, 0);
@@ -692,8 +698,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
                 uint32_t id = allocUniqueHandleIdLocked(gSlots[s].next_vm_id, gSlots[s].vms);
                 if (id != 0) {
                     gSlots[s].vms[i] = { true, id, req->flags, 0, 0, caller, nextGenLocked() };
-                    req->vm_id = id;
-                    err = 0;
+                    req->vm_id = id; err = 0;
                 }
                 break;
             }
@@ -711,12 +716,8 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         int idx = findHandleIndexLocked(gSlots[s].vms, req->vm_id);
         if (idx >= 0) {
             if (!gSlots[s].vms[idx].owner.sameAs(caller)) err = EPERM;
-            else if (vmReferencedByQueueLocked(gSlots[s], req->vm_id)) err = EBUSY;
-            else {
-                gSlots[s].vmTable.removeAllForVM(req->vm_id);
-                gSlots[s].vms[idx] = {};
-                err = 0;
-            }
+            else if (vmReferencedByQueueLocked(gSlots[s].queues, req->vm_id)) err = EBUSY;
+            else { gSlots[s].vmTable.removeAllForVM(req->vm_id); gSlots[s].vms[idx] = {}; err = 0; }
         }
         IOLockUnlock(gLock);
         return err;
@@ -728,25 +729,15 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         const size_t entryBytes = (size_t)req->num_entries * sizeof(struct nmx_xe_vm_bind_entry);
         auto *entries = (struct nmx_xe_vm_bind_entry *)IOMalloc(entryBytes);
         if (!entries) return ENOMEM;
-
         int err = copyin((user_addr_t)req->entries_ptr, entries, entryBytes);
-        if (err != 0) {
-            IOFree(entries, entryBytes);
-            return err;
-        }
+        if (err != 0) { IOFree(entries, entryBytes); return err; }
         for (uint32_t i = 0; i < req->num_entries; i++) {
-            if (nmx_xe_validate_vm_bind_entry(&entries[i]) != 0) {
-                IOFree(entries, entryBytes);
-                return EINVAL;
-            }
+            if (nmx_xe_validate_vm_bind_entry(&entries[i]) != 0) { IOFree(entries, entryBytes); return EINVAL; }
         }
-
         IOLockLock(gLock);
-        if (!gSlots[s].used || gSlots[s].gone) {
-            err = ENXIO;
-        } else if (!gSlots[s].stagedVm) {
-            err = ENOMEM;
-        } else {
+        if (!gSlots[s].used || gSlots[s].gone) err = ENXIO;
+        else if (!gSlots[s].stagedVm) err = ENOMEM;
+        else {
             int vmIdx = findHandleIndexLocked(gSlots[s].vms, req->vm_id);
             if (vmIdx < 0) err = ENOENT;
             else if (!gSlots[s].vms[vmIdx].owner.sameAs(caller)) err = EPERM;
@@ -757,30 +748,24 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             for (uint32_t i = 0; i < req->num_entries; i++) {
                 const struct nmx_xe_vm_bind_entry &e = entries[i];
                 if (e.op == NMX_XE_VM_BIND_MAP) {
-                    int boIdx = findBOIndexLocked(gSlots[s], e.bo_handle);
+                    int boIdx = findBOIndexIn(gSlots[s].bos, kMaxBOs, e.bo_handle);
                     if (boIdx < 0) { err = ENOENT; break; }
                     BOEntry &bo = gSlots[s].bos[boIdx];
                     if (!bo.owner.sameAs(caller)) { err = EPERM; break; }
                     if (bo.vm_id != 0 && bo.vm_id != req->vm_id) { err = EINVAL; break; }
-                    int rc = staged->mapRange(req->vm_id, e.bo_handle, bo.size_bytes,
-                                              e.bo_offset, e.gpu_va, e.size_bytes);
+                    int rc = staged->mapRange(req->vm_id, e.bo_handle, bo.size_bytes, e.bo_offset, e.gpu_va, e.size_bytes);
                     if (rc != 0) { err = (rc == -5) ? ENOMEM : EINVAL; break; }
                 } else if (e.op == NMX_XE_VM_BIND_UNMAP) {
-                    int rc = staged->unmapExact(req->vm_id, e.gpu_va, e.size_bytes);
-                    if (rc != 0) { err = ENOENT; break; }
+                    if (staged->unmapExact(req->vm_id, e.gpu_va, e.size_bytes) != 0) { err = ENOENT; break; }
                 } else if (e.op == NMX_XE_VM_BIND_PREFETCH) {
-                    int boIdx = findBOIndexLocked(gSlots[s], e.bo_handle);
+                    int boIdx = findBOIndexIn(gSlots[s].bos, kMaxBOs, e.bo_handle);
                     if (boIdx < 0) { err = ENOENT; break; }
                     BOEntry &bo = gSlots[s].bos[boIdx];
                     if (!bo.owner.sameAs(caller)) { err = EPERM; break; }
                     if (bo.vm_id != 0 && bo.vm_id != req->vm_id) { err = EINVAL; break; }
-                    if (e.bo_offset > bo.size_bytes || e.size_bytes > bo.size_bytes - e.bo_offset) {
-                        err = EINVAL;
-                        break;
-                    }
+                    if (e.bo_offset > bo.size_bytes || e.size_bytes > bo.size_bytes - e.bo_offset) { err = EINVAL; break; }
                 }
             }
-            // Validate optional sync_out BEFORE committing staged VM table (100% atomic).
             int syncIdx = -1;
             if (err == 0 && req->sync_out_handle != 0) {
                 syncIdx = findHandleIndexLocked(gSlots[s].syncobjs, req->sync_out_handle);
@@ -790,13 +775,10 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             }
             if (err == 0) {
                 memcpy(&gSlots[s].vmTable, staged, sizeof(*staged));
-                if (syncIdx >= 0) {
-                    IOLockWakeup(gLock, &gSlots[s].syncobjs[syncIdx], false);
-                }
+                if (syncIdx >= 0) IOLockWakeup(gLock, &gSlots[s].syncobjs[syncIdx], false);
             }
         }
         IOLockUnlock(gLock);
-
         IOFree(entries, entryBytes);
         return err;
     }
@@ -816,8 +798,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
                 uint32_t id = allocUniqueHandleIdLocked(gSlots[s].next_queue_id, gSlots[s].queues);
                 if (id != 0) {
                     gSlots[s].queues[i] = { true, id, req->engine_class, req->vm_id, req->priority, caller, nextGenLocked() };
-                    req->queue_id = id;
-                    err = 0;
+                    req->queue_id = id; err = 0;
                 }
                 break;
             }
@@ -853,8 +834,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
                 if (id != 0) {
                     gSlots[s].syncobjs[i] = { true, id, req->flags, 0, 0, caller, nextGenLocked() };
                     gSlots[s].syncStates[i].reset((req->flags & 1u) != 0);
-                    req->handle = id;
-                    err = 0;
+                    req->handle = id; err = 0;
                 }
                 break;
             }
@@ -871,9 +851,8 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
         int idx = findHandleIndexLocked(gSlots[s].syncobjs, req->handle);
         if (idx >= 0) {
-            if (!gSlots[s].syncobjs[idx].owner.sameAs(caller)) {
-                err = EPERM;
-            } else {
+            if (!gSlots[s].syncobjs[idx].owner.sameAs(caller)) err = EPERM;
+            else {
                 gSlots[s].syncobjs[idx] = {};
                 gSlots[s].syncStates[idx].reset(false);
                 IOLockWakeup(gLock, &gSlots[s].syncobjs[idx], false);
@@ -892,14 +871,9 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
         int idx = findHandleIndexLocked(gSlots[s].syncobjs, req->handle);
         if (idx >= 0) {
-            if (!gSlots[s].syncobjs[idx].owner.sameAs(caller)) {
-                err = EPERM;
-            } else if (!gSlots[s].syncStates[idx].signal(req->value)) {
-                err = EINVAL;
-            } else {
-                IOLockWakeup(gLock, &gSlots[s].syncobjs[idx], false);
-                err = 0;
-            }
+            if (!gSlots[s].syncobjs[idx].owner.sameAs(caller)) err = EPERM;
+            else if (!gSlots[s].syncStates[idx].signal(req->value)) err = EINVAL;
+            else { IOLockWakeup(gLock, &gSlots[s].syncobjs[idx], false); err = 0; }
         }
         IOLockUnlock(gLock);
         return err;
@@ -909,12 +883,8 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         auto *req = (struct nmx_xe_syncobj_wait *)data;
         if (nmx_xe_validate_syncobj_wait(req) != 0) return EINVAL;
         req->signaled = 0;
-
         uint64_t deadline = 0;
-        if (req->timeout_ns > 0) {
-            nanoseconds_to_deadline((uint64_t)req->timeout_ns, &deadline);
-        }
-
+        if (req->timeout_ns > 0) nanoseconds_to_deadline((uint64_t)req->timeout_ns, &deadline);
         int err = 0;
         xe::core::VmIntervalTable *stagedToFree = nullptr;
         IOLockLock(gLock);
@@ -924,62 +894,37 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         if (!gSlots[s].syncobjs[idx].owner.sameAs(caller)) { IOLockUnlock(gLock); return EPERM; }
         const uint64_t myGen = gSlots[s].syncobjs[idx].gen;
         gSlots[s].sync_waiters++;
-
         for (;;) {
             if (!gSlots[s].used || gSlots[s].gone) { err = ENXIO; break; }
             HandleEntry &he = gSlots[s].syncobjs[idx];
             if (!he.used || he.id != req->handle || he.gen != myGen) { err = ENOENT; break; }
-            if (gSlots[s].syncStates[idx].isSignaled(req->target_value)) {
-                req->signaled = 1;
-                err = 0;
-                break;
-            }
-            if (req->timeout_ns == 0) {
-                req->signaled = 0;
-                err = 0;
-                break;
-            }
+            if (gSlots[s].syncStates[idx].isSignaled(req->target_value)) { req->signaled = 1; break; }
+            if (req->timeout_ns == 0) break;
             int wr = IOLockSleepDeadline(gLock, &gSlots[s].syncobjs[idx], deadline, THREAD_INTERRUPTIBLE);
-            if (wr == THREAD_INTERRUPTED) {
-                err = EINTR;
-                break;
-            }
+            if (wr == THREAD_INTERRUPTED) { err = EINTR; break; }
             if (wr == THREAD_TIMED_OUT) {
-                if (gSlots[s].used && !gSlots[s].gone &&
-                    he.used && he.id == req->handle && he.gen == myGen &&
-                    gSlots[s].syncStates[idx].isSignaled(req->target_value)) {
+                if (gSlots[s].used && !gSlots[s].gone && he.used && he.id == req->handle &&
+                    he.gen == myGen && gSlots[s].syncStates[idx].isSignaled(req->target_value)) {
                     req->signaled = 1;
                 }
-                err = 0;
                 break;
             }
         }
         if (gSlots[s].sync_waiters > 0) gSlots[s].sync_waiters--;
         if (gSlots[s].gone && gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
-            stagedToFree = gSlots[s].stagedVm;
-            gSlots[s].stagedVm = nullptr;
-            gSlots[s].used = false;
+            stagedToFree = gSlots[s].stagedVm; gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
         }
         IOLockUnlock(gLock);
         if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
         return err;
     }
 
-    case NMX_XE_IOC_EXEC: {
-        auto *req = (struct nmx_xe_exec *)data;
-        if (nmx_xe_validate_exec(req) != 0) return EINVAL;
-        return ENOTSUP;
-    }
-    case NMX_XE_IOC_IOSURF_IMPORT: {
-        auto *req = (struct nmx_xe_iosurface_import *)data;
-        if (nmx_xe_validate_iosurface_import(req) != 0) return EINVAL;
-        return ENOTSUP;
-    }
-    case NMX_XE_IOC_IOSURF_DIRTY: {
-        auto *req = (struct nmx_xe_iosurface_dirty *)data;
-        if (nmx_xe_validate_iosurface_dirty(req) != 0) return EINVAL;
-        return ENOTSUP;
-    }
+    case NMX_XE_IOC_EXEC:
+        return (nmx_xe_validate_exec((struct nmx_xe_exec *)data) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_IOC_IOSURF_IMPORT:
+        return (nmx_xe_validate_iosurface_import((struct nmx_xe_iosurface_import *)data) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_IOC_IOSURF_DIRTY:
+        return (nmx_xe_validate_iosurface_dirty((struct nmx_xe_iosurface_dirty *)data) != 0) ? EINVAL : ENOTSUP;
 
     case NMX_XE_IOC_TELEMETRY: {
         auto *tel = (struct nmx_xe_telemetry *)data;
@@ -987,8 +932,8 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         IOLockLock(gLock);
         if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
         tel->temp_c = -1;
-        tel->active_clients = gSlots[s].open_refs;
-        tel->allocated_sysmem_bytes = gSlots[s].alloc_bytes;
+        tel->active_clients = gSlots[s].open_refs + gActiveUserClients;
+        tel->allocated_sysmem_bytes = gGlobalAllocBytes;
         IOLockUnlock(gLock);
         return 0;
     }
@@ -1035,6 +980,7 @@ class NMIntelXeDRMDevice : public IOService {
     OSDeclareDefaultStructors(NMIntelXeDRMDevice)
     int fSlot = -1;
 public:
+    int slotIndex() const { return fSlot; }
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
 };
@@ -1069,20 +1015,14 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     char uniqueBuf[32];
     IOLockLock(gLock);
     if (__atomic_load_n(&gUnloading, __ATOMIC_SEQ_CST) != 0) {
-        IOLockUnlock(gLock);
-        IOFree(staged, sizeof(*staged));
-        IOService::stop(provider);
-        return false;
+        IOLockUnlock(gLock); IOFree(staged, sizeof(*staged)); IOService::stop(provider); return false;
     }
     int s = -1;
     for (int i = 0; i < kMaxDevices; i++) if (!gSlots[i].used) { s = i; break; }
     if (s >= 0) {
         XeSlot &sl = gSlots[s];
         bzero(&sl, sizeof(sl));
-        sl.used = true;
-        sl.pci = info;
-        sl.budget_bytes = kDefaultSysmemBudget;
-        sl.stagedVm = staged;
+        sl.used = true; sl.pci = info; sl.budget_bytes = kDefaultSysmemBudget; sl.stagedVm = staged;
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1090,11 +1030,7 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         gActiveServices++;
     }
     IOLockUnlock(gLock);
-    if (s < 0) {
-        IOFree(staged, sizeof(*staged));
-        IOService::stop(provider);
-        return false;
-    }
+    if (s < 0) { IOFree(staged, sizeof(*staged)); IOService::stop(provider); return false; }
 
     fSlot = s;
     void *card = devfs_make_node(makedev((__uint32_t)gMajor, (__uint32_t)s), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0660, "dri/card%d", s);
@@ -1103,20 +1039,15 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         if (card) devfs_remove(card);
         if (render) devfs_remove(render);
         IOLockLock(gLock);
-        gSlots[s].stagedVm = nullptr;
-        gSlots[s].used = false;
+        gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
         if (gActiveServices > 0) gActiveServices--;
         IOLockUnlock(gLock);
-        IOFree(staged, sizeof(*staged));
-        fSlot = -1;
-        IOService::stop(provider);
-        return false;
+        IOFree(staged, sizeof(*staged)); fSlot = -1; IOService::stop(provider); return false;
     }
     IOLockLock(gLock);
-    gSlots[s].cardNode = card;
-    gSlots[s].renderNode = render;
+    gSlots[s].cardNode = card; gSlots[s].renderNode = render;
     IOLockUnlock(gLock);
-    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d (budget=%llu MiB)",
+    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB)",
              info.vendor_id, info.device_id, uniqueBuf, s, kRenderMinorBase + s,
              (unsigned long long)(kDefaultSysmemBudget / (1024ull * 1024ull)));
     registerService();
@@ -1128,24 +1059,707 @@ void NMIntelXeDRMDevice::stop(IOService *provider) {
         void *card = nullptr, *render = nullptr;
         IOLockLock(gLock);
         XeSlot &sl = gSlots[fSlot];
-        card = sl.cardNode;
-        render = sl.renderNode;
+        card = sl.cardNode; render = sl.renderNode;
         sl.cardNode = sl.renderNode = nullptr;
         sl.gone = true;
-        wakeAllSyncobjsLocked(sl);
-        if (sl.open_refs == 0) {
-            drainSlotLockedAndUnlock(fSlot, true);
-        } else {
-            IOLockUnlock(gLock);
-        }
+        wakeAllSyncobjsLocked(gLock, sl.syncobjs);
+        if (sl.open_refs == 0) drainSlotLockedAndUnlock(fSlot, true);
+        else IOLockUnlock(gLock);
         if (card) devfs_remove(card);
         if (render) devfs_remove(render);
         IOLockLock(gLock);
         if (gActiveServices > 0) gActiveServices--;
-        IOLockUnlock(gLock);
         fSlot = -1;
+        IOLockUnlock(gLock);
     }
     IOService::stop(provider);
+}
+
+// ============================================================================
+// NMIntelXeUserClient — Isolated per-connection state with drained close/stop.
+// ============================================================================
+
+struct ClientState {
+    uint64_t alloc_bytes;
+    uint32_t next_bo_id;
+    uint32_t next_vm_id;
+    uint32_t next_queue_id;
+    uint32_t next_sync_id;
+    BOEntry bos[kMaxClientBOs];
+    BOMapEntry maps[kMaxClientMaps];
+    HandleEntry vms[kMaxHandles];
+    HandleEntry queues[kMaxHandles];
+    HandleEntry syncobjs[kMaxHandles];
+    xe::core::TimelineSyncState syncStates[kMaxHandles];
+    xe::core::VmIntervalTable vmTable;
+    xe::core::VmIntervalTable *stagedVm;
+};
+
+class NMIntelXeUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(NMIntelXeUserClient)
+    task_t fTask = nullptr;
+    bool fPrivileged = false;
+    bool fRegisteredGlobal = false;
+    int fSlot = -1;
+    nm_drm_pciinfo fPci{};
+    IOLock *fLock = nullptr;
+    ClientState *fState = nullptr;
+    volatile uint32_t fClosed = 0;
+    uint32_t fInFlight = 0;
+
+    void drainClientLockedAndUnlock();
+    void closeAndDrain();
+    int dispatchSelector(uint32_t sel, const void *inBuf, void *outBuf);
+public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn clientClose() override;
+    void free() override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+};
+
+OSDefineMetaClassAndStructors(NMIntelXeUserClient, IOUserClient)
+
+bool NMIntelXeUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) {
+    if (type != NMX_XE_UC_TYPE || !owningTask) return false;
+    if (clientHasPrivilege(securityID, kIOClientPrivilegeLocalUser) != kIOReturnSuccess) return false;
+    if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+    task_reference(owningTask);
+    fTask = owningTask;
+    fPrivileged = (clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess);
+    return true;
+}
+
+bool NMIntelXeUserClient::start(IOService *provider) {
+    auto *dev = OSDynamicCast(NMIntelXeDRMDevice, provider);
+    if (!dev || !gLock || dev->isInactive()) return false;
+    if (!IOUserClient::start(provider)) return false;
+
+    // Reserve admission slot & per-slot uc_refs BEFORE allocating ClientState / stagedVm.
+    IOLockLock(gLock);
+    int s = dev->slotIndex();
+    bool ok = (__atomic_load_n(&gUnloading, __ATOMIC_SEQ_CST) == 0) &&
+              (gActiveUserClients < kMaxUserClients) && !dev->isInactive() &&
+              (s >= 0 && s < kMaxDevices && gSlots[s].used && !gSlots[s].gone);
+    if (ok) {
+        fSlot = s;
+        fPci = gSlots[s].pci;
+        gSlots[s].uc_refs++;
+        gActiveUserClients++;
+        fRegisteredGlobal = true;
+    }
+    IOLockUnlock(gLock);
+    if (!ok) {
+        IOUserClient::stop(provider);
+        return false;
+    }
+
+    fLock = IOLockAlloc();
+    fState = (ClientState *)IOMallocZero(sizeof(ClientState));
+    if (fState) fState->stagedVm = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
+    if (!fLock || !fState || !fState->stagedVm) {
+        if (fState) {
+            if (fState->stagedVm) IOFree(fState->stagedVm, sizeof(*fState->stagedVm));
+            IOFree(fState, sizeof(ClientState));
+            fState = nullptr;
+        }
+        if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+        IOLockLock(gLock);
+        if (fRegisteredGlobal) {
+            if (fSlot >= 0 && fSlot < kMaxDevices && gSlots[fSlot].uc_refs > 0) gSlots[fSlot].uc_refs--;
+            if (gActiveUserClients > 0) gActiveUserClients--;
+            fRegisteredGlobal = false;
+        }
+        fSlot = -1;
+        IOLockUnlock(gLock);
+        IOUserClient::stop(provider);
+        return false;
+    }
+    fState->vmTable.clear();
+    for (int i = 0; i < kMaxHandles; i++) fState->syncStates[i].reset(false);
+    return true;
+}
+
+void NMIntelXeUserClient::drainClientLockedAndUnlock() {
+    wakeAllSyncobjsLocked(fLock, fState->syncobjs);
+    for (;;) {
+        IOMemoryMap *maps[kReleaseBatch];
+        int mc = detachMapsBatchIn(fState->maps, kMaxClientMaps, 0, 0, maps, kReleaseBatch);
+        if (mc == 0) break;
+        IOLockUnlock(fLock);
+        releaseBatch(maps, mc, nullptr, 0);
+        IOLockLock(fLock);
+    }
+    uint64_t freedBytes = 0;
+    for (;;) {
+        IOBufferMemoryDescriptor *bos[kReleaseBatch];
+        int bc = 0;
+        for (int i = 0; i < kMaxClientBOs && bc < kReleaseBatch; i++) {
+            BOEntry &e = fState->bos[i];
+            if (e.used && !e.reserved) {
+                freedBytes += e.size_bytes;
+                if (e.mem) bos[bc++] = e.mem;
+                e = {};
+            }
+        }
+        if (bc == 0) break;
+        IOLockUnlock(fLock);
+        releaseBatch(nullptr, 0, bos, bc);
+        IOLockLock(fLock);
+    }
+    if (fState->alloc_bytes >= freedBytes) fState->alloc_bytes -= freedBytes;
+    else fState->alloc_bytes = 0;
+    fState->vmTable.clear();
+    for (int i = 0; i < kMaxHandles; i++) {
+        fState->vms[i] = {};
+        fState->queues[i] = {};
+        fState->syncobjs[i] = {};
+        fState->syncStates[i].reset(false);
+    }
+    IOLockUnlock(fLock);
+    releaseGlobalBytes(freedBytes);
+}
+
+void NMIntelXeUserClient::closeAndDrain() {
+    __atomic_store_n(&fClosed, 1u, __ATOMIC_SEQ_CST);
+    if (fLock && fState) {
+        IOLockLock(fLock);
+        wakeAllSyncobjsLocked(fLock, fState->syncobjs);
+        while (fInFlight > 0) {
+            IOLockSleep(fLock, &fInFlight, THREAD_UNINT);
+        }
+        drainClientLockedAndUnlock();
+    }
+}
+
+IOReturn NMIntelXeUserClient::clientClose() {
+    closeAndDrain();
+    if (!isInactive()) terminate();
+    return kIOReturnSuccess;
+}
+
+void NMIntelXeUserClient::stop(IOService *provider) {
+    closeAndDrain();
+    IOUserClient::stop(provider);
+}
+
+void NMIntelXeUserClient::free() {
+    closeAndDrain();
+    if (fState) {
+        if (fState->stagedVm) IOFree(fState->stagedVm, sizeof(*fState->stagedVm));
+        IOFree(fState, sizeof(ClientState));
+        fState = nullptr;
+    }
+    if (fLock) {
+        IOLockFree(fLock);
+        fLock = nullptr;
+    }
+    if (fRegisteredGlobal && gLock) {
+        IOLockLock(gLock);
+        if (fSlot >= 0 && fSlot < kMaxDevices) {
+            if (gSlots[fSlot].uc_refs > 0) gSlots[fSlot].uc_refs--;
+            if (gSlots[fSlot].gone && gSlots[fSlot].open_refs == 0 && !hasLiveReservationLocked(gSlots[fSlot])) {
+                xe::core::VmIntervalTable *staged = gSlots[fSlot].stagedVm;
+                gSlots[fSlot].stagedVm = nullptr;
+                gSlots[fSlot].used = false;
+                if (gActiveUserClients > 0) gActiveUserClients--;
+                fRegisteredGlobal = false;
+                fSlot = -1;
+                IOLockUnlock(gLock);
+                if (staged) IOFree(staged, sizeof(*staged));
+                goto done_global;
+            }
+        }
+        if (gActiveUserClients > 0) gActiveUserClients--;
+        fRegisteredGlobal = false;
+        fSlot = -1;
+        IOLockUnlock(gLock);
+    }
+done_global:
+    if (fTask) {
+        task_deallocate(fTask);
+        fTask = nullptr;
+    }
+    IOUserClient::free();
+}
+
+int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void *outBuf) {
+    ClientState &st = *fState;
+    ClientId zeroOwner{};
+
+    if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) return ENXIO;
+
+    switch (sel) {
+    case NMX_XE_UC_SEL_DEVICE_INFO:
+        fillDeviceInfo(fPci, (struct nmx_xe_device_info *)outBuf);
+        return 0;
+
+    case NMX_XE_UC_SEL_BO_CREATE: {
+        struct nmx_xe_bo_create req = *(const struct nmx_xe_bo_create *)inBuf;
+        if (nmx_xe_validate_bo_create(&req) != 0) return EINVAL;
+        if (req.flags & NMX_XE_BO_FLAG_SCANOUT) {
+            if (!fPrivileged) return EPERM;
+            if (req.size_bytes > kMaxScanoutBytes) return EINVAL;
+        }
+        const uint64_t reqSize = req.size_bytes;
+
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        if (req.vm_id != 0 && findHandleIndexLocked(st.vms, req.vm_id) < 0) {
+            IOLockUnlock(fLock); return ENOENT;
+        }
+        bool overClient = (st.alloc_bytes >= kPerClientBudget) || (reqSize > kPerClientBudget - st.alloc_bytes);
+        int idx = -1;
+        for (int i = 0; i < kMaxClientBOs; i++) if (!st.bos[i].used) { idx = i; break; }
+        uint64_t myGen = 0;
+        if (idx >= 0 && !overClient) {
+            if (!reserveGlobalBytes(reqSize)) { IOLockUnlock(fLock); return ENOMEM; }
+            myGen = nextGenGlobal();
+            st.bos[idx] = { true, true, 0, req.flags, req.vm_id, zeroOwner, myGen, reqSize, nullptr };
+            st.alloc_bytes += reqSize;
+        }
+        IOLockUnlock(fLock);
+        if (idx < 0 || overClient) return ENOMEM;
+
+        IOOptionBits opts = kIODirectionInOut | kIOMemoryPageable | cacheModeForBO(req.flags);
+        if (req.flags & NMX_XE_BO_FLAG_SCANOUT) {
+            opts = kIODirectionInOut | kIOMemoryPhysicallyContiguous | cacheModeForBO(req.flags);
+        }
+        IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::withOptions(
+            opts, (vm_size_t)reqSize, (vm_size_t)NMX_XE_PAGE_SIZE);
+        bool keepMem = false;
+        int retErr = 0;
+        bool refundGlobal = false;
+        IOLockLock(fLock);
+        BOEntry &e = st.bos[idx];
+        bool owns = e.used && e.reserved && e.gen == myGen;
+        if (!mem || !owns || __atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) {
+            if (owns) {
+                st.alloc_bytes = (st.alloc_bytes >= reqSize) ? (st.alloc_bytes - reqSize) : 0;
+                e = {};
+                refundGlobal = true;
+            }
+            retErr = !mem ? ENOMEM : ENXIO;
+        } else {
+            uint32_t h = allocUniqueBOIdLocked(st.next_bo_id, st.bos, kMaxClientBOs);
+            if (h == 0) {
+                st.alloc_bytes = (st.alloc_bytes >= reqSize) ? (st.alloc_bytes - reqSize) : 0;
+                e = {};
+                refundGlobal = true;
+                retErr = ENOSPC;
+            } else {
+                e.reserved = false; e.handle = h; e.mem = mem;
+                req.handle = h; req.mmap_offset = 0;
+                *(struct nmx_xe_bo_create *)outBuf = req;
+                keepMem = true;
+            }
+        }
+        IOLockUnlock(fLock);
+        if (refundGlobal) releaseGlobalBytes(reqSize);
+        if (mem && !keepMem) mem->release();
+        return retErr;
+    }
+
+    case NMX_XE_UC_SEL_BO_MAP: {
+        struct nmx_xe_bo_map req = *(const struct nmx_xe_bo_map *)inBuf;
+        if (nmx_xe_validate_bo_map(&req) != 0) return EINVAL;
+        if (current_task() != fTask) return EPERM;
+        IOBufferMemoryDescriptor *mem = nullptr;
+        uint64_t boGen = 0, mapGen = 0, mapLen = 0;
+        uint32_t boFlags = 0;
+        int mapIdx = -1, err = 0;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int boIdx = findBOIndexIn(st.bos, kMaxClientBOs, req.handle);
+        if (boIdx < 0) { IOLockUnlock(fLock); return ENOENT; }
+        BOEntry &bo = st.bos[boIdx];
+        if (!bo.mem || req.offset >= bo.size_bytes || req.length > bo.size_bytes - req.offset) {
+            IOLockUnlock(fLock); return EINVAL;
+        }
+        for (int i = 0; i < kMaxClientMaps; i++) if (!st.maps[i].used) { mapIdx = i; break; }
+        if (mapIdx < 0) { IOLockUnlock(fLock); return ENOMEM; }
+        boGen = bo.gen; boFlags = bo.flags;
+        mapLen = req.length ? req.length : (bo.size_bytes - req.offset);
+        mem = bo.mem; mem->retain();
+        mapGen = nextGenGlobal();
+        st.maps[mapIdx] = { true, true, req.handle, zeroOwner, boGen, mapGen, 0, nullptr };
+        IOLockUnlock(fLock);
+
+        IOMemoryMap *umap = mem->createMappingInTask(
+            fTask, 0, mapOptionsForBO(boFlags, req.flags),
+            (IOByteCount)req.offset, (IOByteCount)mapLen);
+        bool keepMap = false;
+        IOLockLock(fLock);
+        BOMapEntry &m = st.maps[mapIdx];
+        bool ownsMap = m.used && m.reserved && m.map_gen == mapGen;
+        int liveBoIdx = findBOIndexIn(st.bos, kMaxClientBOs, req.handle);
+        bool boAlive = (liveBoIdx >= 0 && st.bos[liveBoIdx].gen == boGen);
+        bool closed = (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0);
+        if (!umap || !ownsMap || !boAlive || closed) {
+            if (ownsMap) m = {};
+            err = !umap ? ENOMEM : (closed ? ENXIO : ENOENT);
+        } else {
+            m.reserved = false; m.user_addr = (uint64_t)umap->getAddress(); m.map = umap;
+            req.user_addr = m.user_addr;
+            *(struct nmx_xe_bo_map *)outBuf = req;
+            keepMap = true;
+        }
+        IOLockUnlock(fLock);
+        if (umap && !keepMap) umap->release();
+        mem->release();
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_BO_UNMAP: {
+        const auto *req = (const struct nmx_xe_bo_unmap *)inBuf;
+        if (nmx_xe_validate_bo_unmap(req) != 0) return EINVAL;
+        IOMemoryMap *toRelease = nullptr;
+        int err = ENOENT;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        for (int i = 0; i < kMaxClientMaps; i++) {
+            BOMapEntry &m = st.maps[i];
+            if (m.used && !m.reserved && m.bo_handle == req->handle && m.user_addr == req->user_addr) {
+                toRelease = m.map; m = {}; err = 0; break;
+            }
+        }
+        IOLockUnlock(fLock);
+        if (toRelease) toRelease->release();
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_BO_DESTROY: {
+        const auto *req = (const struct nmx_xe_bo_destroy *)inBuf;
+        if (req->handle == 0 || req->reserved != 0) return EINVAL;
+        IOBufferMemoryDescriptor *boToRelease = nullptr;
+        uint64_t boGen = 0, sz = 0;
+        int err = ENOENT;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int idx = findBOIndexIn(st.bos, kMaxClientBOs, req->handle);
+        if (idx >= 0) {
+            BOEntry &e = st.bos[idx];
+            boGen = e.gen; sz = e.size_bytes; boToRelease = e.mem;
+            st.vmTable.removeAllForBO(e.handle);
+            st.alloc_bytes = (st.alloc_bytes >= sz) ? (st.alloc_bytes - sz) : 0;
+            e = {};
+            err = 0;
+            for (;;) {
+                IOMemoryMap *maps[kReleaseBatch];
+                int mc = detachMapsBatchIn(st.maps, kMaxClientMaps, req->handle, boGen, maps, kReleaseBatch);
+                if (mc == 0) break;
+                IOLockUnlock(fLock);
+                releaseBatch(maps, mc, nullptr, 0);
+                IOLockLock(fLock);
+            }
+        }
+        IOLockUnlock(fLock);
+        if (boToRelease) boToRelease->release();
+        if (sz > 0) releaseGlobalBytes(sz);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_VM_CREATE: {
+        struct nmx_xe_vm_create req = *(const struct nmx_xe_vm_create *)inBuf;
+        if (req.flags & ~1u) return EINVAL;
+        int err = ENOMEM;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        for (int i = 0; i < kMaxHandles; i++) {
+            if (!st.vms[i].used) {
+                uint32_t id = allocUniqueHandleIdLocked(st.next_vm_id, st.vms);
+                if (id != 0) {
+                    st.vms[i] = { true, id, req.flags, 0, 0, zeroOwner, nextGenGlobal() };
+                    req.vm_id = id;
+                    *(struct nmx_xe_vm_create *)outBuf = req;
+                    err = 0;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_VM_DESTROY: {
+        const auto *req = (const struct nmx_xe_vm_destroy *)inBuf;
+        if (req->vm_id == 0 || req->reserved != 0) return EINVAL;
+        int err = ENOENT;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int idx = findHandleIndexLocked(st.vms, req->vm_id);
+        if (idx >= 0) {
+            if (vmReferencedByQueueLocked(st.queues, req->vm_id)) err = EBUSY;
+            else { st.vmTable.removeAllForVM(req->vm_id); st.vms[idx] = {}; err = 0; }
+        }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_VM_BIND: {
+        const auto *req = (const struct nmx_xe_vm_bind *)inBuf;
+        if (nmx_xe_validate_vm_bind(req) != 0) return EINVAL;
+        // Pre-check closed & vm_id BEFORE allocating or reading user memory.
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        if (findHandleIndexLocked(st.vms, req->vm_id) < 0) { IOLockUnlock(fLock); return ENOENT; }
+        IOLockUnlock(fLock);
+
+        const size_t entryBytes = (size_t)req->num_entries * sizeof(struct nmx_xe_vm_bind_entry);
+        auto *entries = (struct nmx_xe_vm_bind_entry *)IOMalloc(entryBytes);
+        if (!entries) return ENOMEM;
+
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            (mach_vm_address_t)req->entries_ptr, (mach_vm_size_t)entryBytes, kIODirectionOut, fTask);
+        if (!md) { IOFree(entries, entryBytes); return EINVAL; }
+        IOReturn pr = md->prepare(kIODirectionOut);
+        if (pr != kIOReturnSuccess) { md->release(); IOFree(entries, entryBytes); return EFAULT; }
+        IOByteCount got = md->readBytes(0, entries, entryBytes);
+        md->complete(kIODirectionOut);
+        md->release();
+        if (got != entryBytes) { IOFree(entries, entryBytes); return EFAULT; }
+
+        for (uint32_t i = 0; i < req->num_entries; i++) {
+            if (nmx_xe_validate_vm_bind_entry(&entries[i]) != 0) { IOFree(entries, entryBytes); return EINVAL; }
+        }
+        int err = 0;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) err = ENXIO;
+        else if (findHandleIndexLocked(st.vms, req->vm_id) < 0) err = ENOENT;
+        else {
+            xe::core::VmIntervalTable *staged = st.stagedVm;
+            memcpy(staged, &st.vmTable, sizeof(*staged));
+            for (uint32_t i = 0; i < req->num_entries; i++) {
+                const struct nmx_xe_vm_bind_entry &e = entries[i];
+                if (e.op == NMX_XE_VM_BIND_MAP) {
+                    int boIdx = findBOIndexIn(st.bos, kMaxClientBOs, e.bo_handle);
+                    if (boIdx < 0) { err = ENOENT; break; }
+                    BOEntry &bo = st.bos[boIdx];
+                    if (bo.vm_id != 0 && bo.vm_id != req->vm_id) { err = EINVAL; break; }
+                    int rc = staged->mapRange(req->vm_id, e.bo_handle, bo.size_bytes, e.bo_offset, e.gpu_va, e.size_bytes);
+                    if (rc != 0) { err = (rc == -5) ? ENOMEM : EINVAL; break; }
+                } else if (e.op == NMX_XE_VM_BIND_UNMAP) {
+                    if (staged->unmapExact(req->vm_id, e.gpu_va, e.size_bytes) != 0) { err = ENOENT; break; }
+                } else if (e.op == NMX_XE_VM_BIND_PREFETCH) {
+                    int boIdx = findBOIndexIn(st.bos, kMaxClientBOs, e.bo_handle);
+                    if (boIdx < 0) { err = ENOENT; break; }
+                    BOEntry &bo = st.bos[boIdx];
+                    if (bo.vm_id != 0 && bo.vm_id != req->vm_id) { err = EINVAL; break; }
+                    if (e.bo_offset > bo.size_bytes || e.size_bytes > bo.size_bytes - e.bo_offset) { err = EINVAL; break; }
+                }
+            }
+            int syncIdx = -1;
+            if (err == 0 && req->sync_out_handle != 0) {
+                syncIdx = findHandleIndexLocked(st.syncobjs, req->sync_out_handle);
+                if (syncIdx < 0) err = ENOENT;
+                else if (!st.syncStates[syncIdx].signal(req->sync_out_value)) err = EINVAL;
+            }
+            if (err == 0) {
+                memcpy(&st.vmTable, staged, sizeof(*staged));
+                if (syncIdx >= 0) IOLockWakeup(fLock, &st.syncobjs[syncIdx], false);
+            }
+        }
+        IOLockUnlock(fLock);
+        IOFree(entries, entryBytes);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_QUEUE_CREATE: {
+        struct nmx_xe_exec_queue_create req = *(const struct nmx_xe_exec_queue_create *)inBuf;
+        if (nmx_xe_validate_exec_queue_create(&req) != 0) return EINVAL;
+        if (req.priority == NMX_XE_PRIO_REALTIME && !fPrivileged) return EPERM;
+        int err = ENOMEM;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        if (findHandleIndexLocked(st.vms, req.vm_id) < 0) { IOLockUnlock(fLock); return ENOENT; }
+        for (int i = 0; i < kMaxHandles; i++) {
+            if (!st.queues[i].used) {
+                uint32_t id = allocUniqueHandleIdLocked(st.next_queue_id, st.queues);
+                if (id != 0) {
+                    st.queues[i] = { true, id, req.engine_class, req.vm_id, req.priority, zeroOwner, nextGenGlobal() };
+                    req.queue_id = id;
+                    *(struct nmx_xe_exec_queue_create *)outBuf = req;
+                    err = 0;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_QUEUE_DESTROY: {
+        const auto *req = (const struct nmx_xe_queue_destroy *)inBuf;
+        if (req->queue_id == 0 || req->reserved != 0) return EINVAL;
+        int err = ENOENT;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int idx = findHandleIndexLocked(st.queues, req->queue_id);
+        if (idx >= 0) { st.queues[idx] = {}; err = 0; }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_SYNCOBJ_CREATE: {
+        struct nmx_xe_syncobj_create req = *(const struct nmx_xe_syncobj_create *)inBuf;
+        if (req.flags & ~1u) return EINVAL;
+        int err = ENOMEM;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        for (int i = 0; i < kMaxHandles; i++) {
+            if (!st.syncobjs[i].used) {
+                uint32_t id = allocUniqueHandleIdLocked(st.next_sync_id, st.syncobjs);
+                if (id != 0) {
+                    st.syncobjs[i] = { true, id, req.flags, 0, 0, zeroOwner, nextGenGlobal() };
+                    st.syncStates[i].reset((req.flags & 1u) != 0);
+                    req.handle = id;
+                    *(struct nmx_xe_syncobj_create *)outBuf = req;
+                    err = 0;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_SYNCOBJ_DESTROY: {
+        const auto *req = (const struct nmx_xe_syncobj_destroy *)inBuf;
+        if (req->handle == 0 || req->reserved != 0) return EINVAL;
+        int err = ENOENT;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int idx = findHandleIndexLocked(st.syncobjs, req->handle);
+        if (idx >= 0) {
+            st.syncobjs[idx] = {};
+            st.syncStates[idx].reset(false);
+            IOLockWakeup(fLock, &st.syncobjs[idx], false);
+            err = 0;
+        }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_SYNCOBJ_SIGNAL: {
+        const auto *req = (const struct nmx_xe_syncobj_signal *)inBuf;
+        if (nmx_xe_validate_syncobj_signal(req) != 0) return EINVAL;
+        int err = ENOENT;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int idx = findHandleIndexLocked(st.syncobjs, req->handle);
+        if (idx >= 0) {
+            if (!st.syncStates[idx].signal(req->value)) err = EINVAL;
+            else { IOLockWakeup(fLock, &st.syncobjs[idx], false); err = 0; }
+        }
+        IOLockUnlock(fLock);
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_SYNCOBJ_WAIT: {
+        struct nmx_xe_syncobj_wait req = *(const struct nmx_xe_syncobj_wait *)inBuf;
+        if (nmx_xe_validate_syncobj_wait(&req) != 0) return EINVAL;
+        req.signaled = 0;
+        uint64_t deadline = 0;
+        if (req.timeout_ns > 0) nanoseconds_to_deadline((uint64_t)req.timeout_ns, &deadline);
+        int err = 0;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        int idx = findHandleIndexLocked(st.syncobjs, req.handle);
+        if (idx < 0) { IOLockUnlock(fLock); return ENOENT; }
+        const uint64_t myGen = st.syncobjs[idx].gen;
+        for (;;) {
+            if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { err = ENXIO; break; }
+            HandleEntry &he = st.syncobjs[idx];
+            if (!he.used || he.id != req.handle || he.gen != myGen) { err = ENOENT; break; }
+            if (st.syncStates[idx].isSignaled(req.target_value)) { req.signaled = 1; break; }
+            if (req.timeout_ns == 0) break;
+            int wr = IOLockSleepDeadline(fLock, &st.syncobjs[idx], deadline, THREAD_INTERRUPTIBLE);
+            if (wr == THREAD_INTERRUPTED) { err = EINTR; break; }
+            if (wr == THREAD_TIMED_OUT) {
+                if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) == 0 && he.used &&
+                    he.id == req.handle && he.gen == myGen &&
+                    st.syncStates[idx].isSignaled(req.target_value)) {
+                    req.signaled = 1;
+                }
+                break;
+            }
+        }
+        IOLockUnlock(fLock);
+        if (err == 0) *(struct nmx_xe_syncobj_wait *)outBuf = req;
+        return err;
+    }
+
+    case NMX_XE_UC_SEL_TELEMETRY: {
+        struct nmx_xe_telemetry tel{};
+        tel.temp_c = -1;
+        IOLockLock(gLock);
+        if (fSlot < 0 || fSlot >= kMaxDevices || !gSlots[fSlot].used || gSlots[fSlot].gone) {
+            IOLockUnlock(gLock);
+            return ENXIO;
+        }
+        // Only expose global counters to privileged callers.
+        if (fPrivileged) {
+            tel.active_clients = gSlots[fSlot].open_refs + gActiveUserClients;
+            tel.allocated_sysmem_bytes = gGlobalAllocBytes;
+        }
+        IOLockUnlock(gLock);
+        if (!fPrivileged) {
+            IOLockLock(fLock);
+            tel.active_clients = 1;
+            tel.allocated_sysmem_bytes = st.alloc_bytes;
+            IOLockUnlock(fLock);
+        }
+        *(struct nmx_xe_telemetry *)outBuf = tel;
+        return 0;
+    }
+
+    case NMX_XE_UC_SEL_EXEC:
+        return (nmx_xe_validate_exec((const struct nmx_xe_exec *)inBuf) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_UC_SEL_IOSURF_IMPORT:
+        return (nmx_xe_validate_iosurface_import((const struct nmx_xe_iosurface_import *)inBuf) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_UC_SEL_IOSURF_DIRTY:
+        return (nmx_xe_validate_iosurface_dirty((const struct nmx_xe_iosurface_dirty *)inBuf) != 0) ? EINVAL : ENOTSUP;
+    default:
+        return ENOTTY;
+    }
+}
+
+IOReturn NMIntelXeUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                             IOExternalMethodDispatch *, OSObject *, void *) {
+    if (!args || !fLock || !fState) return kIOReturnBadArgument;
+    if (args->scalarInputCount != 0 || args->scalarOutputCount != 0 ||
+        args->structureInputDescriptor != nullptr || args->structureOutputDescriptor != nullptr ||
+        args->asyncWakePort != MACH_PORT_NULL || args->asyncReferenceCount != 0) {
+        return kIOReturnBadArgument;
+    }
+    struct nmx_xe_uc_spec sp{};
+    if (nmx_xe_uc_spec_for(selector, &sp) != 0) return kIOReturnUnsupported;
+    if (args->structureInputSize != sp.in_size || args->structureOutputSize != sp.out_size) {
+        return kIOReturnBadArgument;
+    }
+    if ((sp.in_size > 0 && !args->structureInput) || (sp.out_size > 0 && !args->structureOutput)) {
+        return kIOReturnBadArgument;
+    }
+
+    IOLockLock(fLock);
+    if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0 || isInactive()) {
+        IOLockUnlock(fLock);
+        return kIOReturnNotAttached;
+    }
+    fInFlight++;
+    IOLockUnlock(fLock);
+
+    int err = dispatchSelector(selector, args->structureInput, args->structureOutput);
+
+    IOLockLock(fLock);
+    if (fInFlight > 0) fInFlight--;
+    if (fInFlight == 0 && __atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) {
+        IOLockWakeup(fLock, &fInFlight, false);
+    }
+    IOLockUnlock(fLock);
+    return errnoToIORet(err);
 }
 
 extern "C" kern_return_t nmxe_drm_start(kmod_info_t *, void *) {
@@ -1155,6 +1769,8 @@ extern "C" kern_return_t nmxe_drm_start(kmod_info_t *, void *) {
     __atomic_store_n(&gUnloading, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gInFlight, 0u, __ATOMIC_SEQ_CST);
     gActiveServices = 0;
+    gActiveUserClients = 0;
+    gGlobalAllocBytes = 0;
     gMajor = cdevsw_add(-1, &gCdevsw);
     if (gMajor < 0) { IOLockFree(gLock); gLock = nullptr; return KERN_FAILURE; }
     sysctl_register_oid(&sysctl__debug_nmxaccel_primary);
@@ -1173,7 +1789,8 @@ extern "C" kern_return_t nmxe_drm_stop(kmod_info_t *, void *) {
         return KERN_FAILURE;
     }
     IOLockLock(gLock);
-    bool busy = (gActiveServices > 0) || (__atomic_load_n(&gInFlight, __ATOMIC_SEQ_CST) != 0);
+    bool busy = (gActiveServices > 0) || (gActiveUserClients > 0) ||
+                (__atomic_load_n(&gInFlight, __ATOMIC_SEQ_CST) != 0);
     for (int i = 0; !busy && i < 2 * kMaxDevices; i++) if (gMinorOpen[i] > 0) busy = true;
     for (int i = 0; !busy && i < kMaxDevices; i++) {
         if (gSlots[i].used && (!gSlots[i].gone || gSlots[i].open_refs > 0 || hasLiveReservationLocked(gSlots[i]))) {
@@ -1198,4 +1815,4 @@ extern "C" kern_return_t nmxe_drm_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(org.intelxe.NMIntelXeDRM, "0.2.0", nmxe_drm_start, nmxe_drm_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(org.intelxe.NMIntelXeDRM, "0.3.0", nmxe_drm_start, nmxe_drm_stop) }

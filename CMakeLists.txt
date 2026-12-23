@@ -22,6 +22,19 @@ add_executable(test_xe_core tests/test_xe_core.cpp)
 target_include_directories(test_xe_core PRIVATE include)
 add_test(NAME xe_core COMMAND test_xe_core)
 
+# Userspace pure-C IOKit client library for Mesa ANV (replaces libdrm on macOS)
+add_library(nmx_xe_client STATIC src/nmx_xe_client.c)
+target_include_directories(nmx_xe_client PUBLIC include)
+if(APPLE)
+  find_library(FW_IOKIT IOKit REQUIRED)
+  target_link_libraries(nmx_xe_client PUBLIC ${FW_IOKIT})
+endif()
+
+# Unit tests: IOUserClient selector ABI, IOReturn<->errno mapping, client null/open safety
+add_executable(test_xe_uc tests/test_xe_uc.cpp)
+target_link_libraries(test_xe_uc PRIVATE nmx_xe_client)
+add_test(NAME xe_uc COMMAND test_xe_uc)
+
 # Unit tests: Display v12 HDMI wiring, GMBUS, VBLANK/flip IRQ, EDID RGB sanitizer, PWM backlight
 add_executable(test_display12_core tests/test_display12_core.cpp)
 target_include_directories(test_display12_core PRIVATE include)
