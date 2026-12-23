@@ -24,7 +24,7 @@ jobs:
             zlib1g-dev libexpat1-dev libzstd-dev libelf-dev \
             llvm-22-dev llvm-22-tools clang-22 libclang-22-dev \
             libclang-cpp22-dev libllvmspirvlib-22-dev libclc-22-dev \
-            libspirv-tools-dev
+            spirv-tools
 
       - name: Checkout exact Mesa 26.3.0-rc3 commit (90a959eb)
         run: |
