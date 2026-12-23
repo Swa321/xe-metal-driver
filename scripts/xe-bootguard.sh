@@ -106,6 +106,7 @@ while true; do
     fi
   else
     alive_since=0
+    last_pid=""
   fi
   sleep 2
 done

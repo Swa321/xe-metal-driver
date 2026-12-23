@@ -44,9 +44,9 @@ extern "C" {
 enum nmx_xe_engine_class {
     NMX_XE_ENGINE_RENDER  = 0,  // RCS0 (3D / compute / compositing)
     NMX_XE_ENGINE_COPY    = 1,  // BCS0 (blitter / fast clear / DMA)
-    NMX_XE_ENGINE_VDECODE = 2,  // VCS0/VCS1 (VDBox QuickSync decode)
-    NMX_XE_ENGINE_VENC    = 3,  // VECS0/VDBox (VDEnc encode / SFC)
-    NMX_XE_ENGINE_COMPUTE = 4,  // CCS (if present; TGL Xe-LP shares RCS)
+    NMX_XE_ENGINE_VDECODE       = 2,  // VCS0/VCS1 (VDBox QuickSync decode & VDEnc encode)
+    NMX_XE_ENGINE_VIDEO_ENHANCE = 3,  // VECS0 (Video Enhance / SFC; matches Linux xe_drm.h class 3)
+    NMX_XE_ENGINE_COMPUTE       = 4,  // CCS (if present; TGL Xe-LP shares RCS)
     NMX_XE_ENGINE_COUNT   = 5
 };
 
