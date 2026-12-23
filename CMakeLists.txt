@@ -40,6 +40,11 @@ add_executable(test_display12_core tests/test_display12_core.cpp)
 target_include_directories(test_display12_core PRIVATE include)
 add_test(NAME display12_core COMMAND test_display12_core)
 
+# Unit tests: Tiger Lake 8086:9A49 Gen12 MMIO/GT fuses/PPGTT PTE/CSB/GDRST/CSS firmware header
+add_executable(test_tgl_hw tests/test_tgl_hw.cpp)
+target_include_directories(test_tgl_hw PRIVATE include)
+add_test(NAME tgl_hw COMMAND test_tgl_hw)
+
 # Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
 if(APPLE)
   find_library(FW_FOUNDATION Foundation REQUIRED)
