@@ -45,6 +45,11 @@ add_executable(test_tgl_hw tests/test_tgl_hw.cpp)
 target_include_directories(test_tgl_hw PRIVATE include)
 add_test(NAME tgl_hw COMMAND test_tgl_hw)
 
+# Unit + concurrency stress tests: Gen12 ring buffer, atomic VM_BIND, syncobj ABA, global budget
+add_executable(test_xe_stress tests/test_xe_stress.cpp)
+target_include_directories(test_xe_stress PRIVATE include)
+add_test(NAME xe_stress COMMAND test_xe_stress)
+
 # Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
 if(APPLE)
   find_library(FW_FOUNDATION Foundation REQUIRED)
