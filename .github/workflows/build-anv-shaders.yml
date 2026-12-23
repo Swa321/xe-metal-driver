@@ -27,11 +27,12 @@ jobs:
             spirv-tools spirv-headers
           if ! pkg-config --exists SPIRV-Tools; then
             echo "Building SPIRV-Tools from source (Ubuntu 26.04 lacks SPIRV-Tools.pc)"
-            git clone --depth 1 --branch v2025.4 https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools
+            git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/spirv-tools
             git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git /tmp/spirv-tools/external/spirv-headers
             cmake -S /tmp/spirv-tools -B /tmp/spirv-tools/build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_INSTALL_PREFIX=/usr/local \
+              -DSPIRV_WERROR=OFF \
               -DSPIRV_SKIP_TESTS=ON \
               -DSPIRV_SKIP_EXECUTABLES=ON
             sudo cmake --build /tmp/spirv-tools/build --target install
