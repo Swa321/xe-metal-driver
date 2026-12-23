@@ -6,7 +6,9 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifndef KERNEL
 #include <limits.h>
+#endif
 
 #ifdef __APPLE__
 #include <sys/ioccom.h>
