@@ -1,0 +1,668 @@
+diff --git a/src/intel/common/intel_gem.c b/src/intel/common/intel_gem.c
+index 669dfe2..584eb02 100644
+--- a/src/intel/common/intel_gem.c
++++ b/src/intel/common/intel_gem.c
+@@ -109,6 +109,8 @@ intel_gem_read_render_timestamp(int fd,
+       return i915_gem_read_render_timestamp(fd, value);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_read_render_timestamp(fd, value);
++   case INTEL_KMD_TYPE_NMX_XE:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -135,6 +137,8 @@ intel_gem_read_correlate_cpu_gpu_timestamp(int fd,
+                                                      cpu_timestamp,
+                                                      gpu_timestamp,
+                                                      cpu_delta);
++   case INTEL_KMD_TYPE_NMX_XE:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -156,6 +160,8 @@ intel_gem_supports_protected_context(int fd, enum intel_kmd_type kmd_type)
+       return i915_gem_supports_protected_context(fd);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_supports_protected_exec_queue(fd);
++   case INTEL_KMD_TYPE_NMX_XE:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -170,6 +176,8 @@ intel_gem_supports_huc(int fd, enum intel_kmd_type kmd_type)
+       return i915_gem_supports_huc(fd);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_supports_huc(fd);
++   case INTEL_KMD_TYPE_NMX_XE:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -210,6 +218,8 @@ intel_gem_can_render_on_fd(int fd, enum intel_kmd_type kmd_type)
+       return i915_gem_can_render_on_fd(fd);
+    case INTEL_KMD_TYPE_XE:
+       return xe_gem_can_render_on_fd(fd);
++   case INTEL_KMD_TYPE_NMX_XE:
++      return false;
+    default:
+       UNREACHABLE("Missing");
+       return false;
+diff --git a/src/intel/decoder/meson.build b/src/intel/decoder/meson.build
+index 1f0a844..96ae199 100644
+--- a/src/intel/decoder/meson.build
++++ b/src/intel/decoder/meson.build
+@@ -40,20 +40,26 @@ idep_intel_decoder = declare_dependency(
+   dependencies : libintel_decoder_deps,
+ )
+ 
+-libintel_decoder_gen = static_library(
+-  'intel_decoder_gen',
+-  [libintel_decoder_gen_files, genX_xml_h, sha1_h],
+-  include_directories : [inc_include, inc_src, inc_intel],
+-  c_args : [no_override_init_args, soong_compat_c_args, sse2_args],
+-  gnu_symbol_visibility : 'hidden',
+-  dependencies : [idep_intel_decoder, idep_intel_compiler_gen],
+-  build_by_default : false,
+-)
++if dep_expat.found()
++  libintel_decoder_gen = static_library(
++    'intel_decoder_gen',
++    [libintel_decoder_gen_files, genX_xml_h, sha1_h],
++    include_directories : [inc_include, inc_src, inc_intel],
++    c_args : [no_override_init_args, soong_compat_c_args, sse2_args],
++    gnu_symbol_visibility : 'hidden',
++    dependencies : [idep_intel_decoder, idep_intel_compiler_gen],
++    build_by_default : false,
++  )
+ 
+-idep_intel_decoder_gen = declare_dependency(
+-  link_with : [libintel_decoder_gen],
+-  dependencies : [idep_intel_decoder, idep_intel_compiler_gen],
+-)
++  idep_intel_decoder_gen = declare_dependency(
++    link_with : [libintel_decoder_gen],
++    dependencies : [idep_intel_decoder, idep_intel_compiler_gen],
++  )
++else
++  idep_intel_decoder_gen = declare_dependency(
++    dependencies : [idep_intel_decoder, idep_intel_compiler_gen],
++  )
++endif
+ 
+ if with_intel_elk
+   libintel_decoder_elk = static_library(
+diff --git a/src/intel/dev/intel_device_info.c b/src/intel/dev/intel_device_info.c
+index 492011e..3f68935 100644
+--- a/src/intel/dev/intel_device_info.c
++++ b/src/intel/dev/intel_device_info.c
+@@ -2114,6 +2114,10 @@ intel_get_device_info_from_fd(int fd, struct intel_device_info *devinfo, int min
+             mesa_logw("Support for this platform is experimental with Xe KMD, bug reports may be ignored.");
+       }
+       break;
++   case INTEL_KMD_TYPE_NMX_XE:
++      devinfo->gtt_size = 1ull << 48;
++      ret = intel_device_info_compute_system_memory(devinfo, false);
++      break;
+    default:
+       ret = false;
+       UNREACHABLE("Missing");
+@@ -2161,6 +2165,9 @@ bool intel_device_info_update_memory_info(struct intel_device_info *devinfo, int
+    case INTEL_KMD_TYPE_XE:
+       ret = intel_device_info_xe_query_regions(fd, devinfo, true);
+       break;
++   case INTEL_KMD_TYPE_NMX_XE:
++      ret = intel_device_info_compute_system_memory(devinfo, true);
++      break;
+    default:
+       ret = false;
+    }
+diff --git a/src/intel/dev/intel_hwconfig.c b/src/intel/dev/intel_hwconfig.c
+index 387fdd9..b9222cc 100644
+--- a/src/intel/dev/intel_hwconfig.c
++++ b/src/intel/dev/intel_hwconfig.c
+@@ -374,6 +374,9 @@ intel_get_hwconfig_table(int fd, struct intel_device_info *devinfo,
+       return intel_device_info_i915_query_hwconfig(fd, hwconfig_len);
+    case INTEL_KMD_TYPE_XE:
+       return intel_device_info_xe_query_hwconfig(fd, hwconfig_len);
++   case INTEL_KMD_TYPE_NMX_XE:
++      *hwconfig_len = 0;
++      return NULL;
+    default:
+       UNREACHABLE("unknown kmd type");
+       return NULL;
+diff --git a/src/intel/dev/intel_kmd.c b/src/intel/dev/intel_kmd.c
+index 84cd676..a50f590 100644
+--- a/src/intel/dev/intel_kmd.c
++++ b/src/intel/dev/intel_kmd.c
+@@ -31,6 +31,10 @@
+ enum intel_kmd_type
+ intel_get_kmd_type(int fd)
+ {
++#ifdef __APPLE__
++   (void)fd;
++   return INTEL_KMD_TYPE_NMX_XE;
++#else
+    enum intel_kmd_type type = INTEL_KMD_TYPE_INVALID;
+    drmVersionPtr version = drmGetVersion(fd);
+ 
+@@ -49,4 +53,5 @@ intel_get_kmd_type(int fd)
+    drmFreeVersion(version);
+ 
+    return type;
++#endif
+ }
+diff --git a/src/intel/dev/intel_kmd.h b/src/intel/dev/intel_kmd.h
+index 6ea6617..aab6b63 100644
+--- a/src/intel/dev/intel_kmd.h
++++ b/src/intel/dev/intel_kmd.h
+@@ -31,6 +31,7 @@ enum intel_kmd_type {
+    INTEL_KMD_TYPE_INVALID = 0,
+    INTEL_KMD_TYPE_I915,
+    INTEL_KMD_TYPE_XE,
++   INTEL_KMD_TYPE_NMX_XE, /* macOS NMIntelXeDRM IOUserClient backend */
+    INTEL_KMD_TYPE_STUB, /* Only used by ANV to run tests */
+    INTEL_KMD_TYPE_LAST
+ };
+diff --git a/src/intel/shaders/meson.build b/src/intel/shaders/meson.build
+index a668bc3..209543f 100644
+--- a/src/intel/shaders/meson.build
++++ b/src/intel/shaders/meson.build
+@@ -29,8 +29,7 @@ intel_shader_files = files(
+   'util.cl',
+ )
+ 
+-intel_shaders_gens = [ [ 80,   8],
+-                       [ 90,   9],
++intel_shaders_gens = [ [ 90,   9],
+                        [110,  11],
+                        [120,  12],
+                        [125, 125],
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index ade4a8c..c8835f7 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -33,6 +33,24 @@
+ #include "common/intel_aux_map.h"
+ #include "util/anon_file.h"
+ #include "util/futex.h"
++#if !UTIL_FUTEX_SUPPORTED
++#include <sched.h>
++static inline int
++futex_wake(uint32_t *addr, int32_t count)
++{
++   (void)addr;
++   (void)count;
++   return 0;
++}
++static inline int
++futex_wait(uint32_t *addr, int32_t value, const struct timespec *timeout)
++{
++   (void)timeout;
++   if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == (uint32_t)value)
++      sched_yield();
++   return 0;
++}
++#endif
+ #include "util/os_mman.h"
+ 
+ #ifdef HAVE_VALGRIND
+diff --git a/src/intel/vulkan/anv_api_version.h b/src/intel/vulkan/anv_api_version.h
+index 3a5313e..dcf70e4 100644
+--- a/src/intel/vulkan/anv_api_version.h
++++ b/src/intel/vulkan/anv_api_version.h
+@@ -7,7 +7,8 @@
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) ||     \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    defined(VK_USE_PLATFORM_METAL_EXT)
+ #define ANV_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index f609ffc..6128e61 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -27,7 +27,9 @@
+ #include <fcntl.h>
+ #include "drm-uapi/drm_fourcc.h"
+ #include "drm-uapi/drm.h"
++#ifndef __APPLE__
+ #include <xf86drm.h>
++#endif
+ 
+ #include "anv_private.h"
+ #include "anv_measure.h"
+@@ -48,6 +50,9 @@
+ 
+ #include "i915/anv_device.h"
+ #include "xe/anv_device.h"
++#ifdef __APPLE__
++#include "nmx_xe/nmx_xe_anv.h"
++#endif
+ 
+ #include "genxml/gen70_pack.h"
+ #include "genxml/genX_bits.h"
+@@ -257,10 +262,15 @@ anv_device_setup_context_or_vm(struct anv_device *device,
+                                const uint32_t num_queues)
+ {
+    switch (device->info->kmd_type) {
++#ifdef __APPLE__
++   case INTEL_KMD_TYPE_NMX_XE:
++      return anv_nmx_xe_device_setup_vm(device);
++#else
+    case INTEL_KMD_TYPE_I915:
+       return anv_i915_device_setup_context(device, pCreateInfo, num_queues);
+    case INTEL_KMD_TYPE_XE:
+       return anv_xe_device_setup_vm(device);
++#endif
+    default:
+       UNREACHABLE("Missing");
+       return VK_ERROR_UNKNOWN;
+@@ -271,6 +281,10 @@ static bool
+ anv_device_destroy_context_or_vm(struct anv_device *device)
+ {
+    switch (device->info->kmd_type) {
++#ifdef __APPLE__
++   case INTEL_KMD_TYPE_NMX_XE:
++      return anv_nmx_xe_device_destroy_vm(device);
++#else
+    case INTEL_KMD_TYPE_I915:
+       if (device->physical->has_vm_control)
+          return anv_i915_device_destroy_vm(device);
+@@ -278,6 +292,7 @@ anv_device_destroy_context_or_vm(struct anv_device *device)
+          return intel_gem_destroy_context(device->fd, device->context_id);
+    case INTEL_KMD_TYPE_XE:
+       return anv_xe_device_destroy_vm(device);
++#endif
+    default:
+       UNREACHABLE("Missing");
+       return false;
+@@ -941,17 +956,25 @@ VkResult anv_CreateDevice(
+    }
+ 
+    switch (device->info->kmd_type) {
++#ifdef __APPLE__
++   case INTEL_KMD_TYPE_NMX_XE:
++      device->vk.check_status = anv_nmx_xe_device_check_status;
++      break;
++#else
+    case INTEL_KMD_TYPE_I915:
+       device->vk.check_status = anv_i915_device_check_status;
+       break;
+    case INTEL_KMD_TYPE_XE:
+       device->vk.check_status = anv_xe_device_check_status;
+       break;
++#endif
+    default:
+       UNREACHABLE("Missing");
+    }
+ 
++#ifndef __APPLE__
+    device->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++#endif
+    device->vk.command_buffer_ops = &anv_cmd_buffer_ops;
+ 
+    if (physical_device->info.is_virtio)
+diff --git a/src/intel/vulkan/anv_gem.c b/src/intel/vulkan/anv_gem.c
+index 8a0b806..ff8f8c0 100644
+--- a/src/intel/vulkan/anv_gem.c
++++ b/src/intel/vulkan/anv_gem.c
+@@ -42,6 +42,7 @@ anv_gem_get_tiling(struct anv_device *device, uint32_t gem_handle)
+    case INTEL_KMD_TYPE_I915:
+       return anv_i915_gem_get_tiling(device, gem_handle);
+    case INTEL_KMD_TYPE_XE:
++   case INTEL_KMD_TYPE_NMX_XE:
+       return -1;
+    default:
+       UNREACHABLE("missing");
+@@ -57,6 +58,7 @@ anv_gem_set_tiling(struct anv_device *device,
+    case INTEL_KMD_TYPE_I915:
+       return anv_i915_gem_set_tiling(device, gem_handle, stride, tiling);
+    case INTEL_KMD_TYPE_XE:
++   case INTEL_KMD_TYPE_NMX_XE:
+       return 0;
+    default:
+       UNREACHABLE("missing");
+@@ -67,6 +69,11 @@ anv_gem_set_tiling(struct anv_device *device,
+ int
+ anv_gem_handle_to_fd(struct anv_device *device, uint32_t gem_handle)
+ {
++#ifdef __APPLE__
++   (void)device;
++   (void)gem_handle;
++   return -ENOTSUP;
++#else
+    struct drm_prime_handle args = {
+       .handle = gem_handle,
+       .flags = DRM_CLOEXEC | DRM_RDWR,
+@@ -77,11 +84,17 @@ anv_gem_handle_to_fd(struct anv_device *device, uint32_t gem_handle)
+       return -errno;
+ 
+    return args.fd;
++#endif
+ }
+ 
+ uint32_t
+ anv_gem_fd_to_handle(struct anv_device *device, int fd)
+ {
++#ifdef __APPLE__
++   (void)device;
++   (void)fd;
++   return 0;
++#else
+    struct drm_prime_handle args = {
+       .fd = fd,
+    };
+@@ -91,6 +104,7 @@ anv_gem_fd_to_handle(struct anv_device *device, int fd)
+       return 0;
+ 
+    return args.handle;
++#endif
+ }
+ 
+ VkResult
+@@ -105,6 +119,7 @@ anv_gem_import_bo_alloc_flags_to_bo_flags(struct anv_device *device,
+                                                             alloc_flags,
+                                                             bo_flags);
+    case INTEL_KMD_TYPE_XE:
++   case INTEL_KMD_TYPE_NMX_XE:
+       *bo_flags = device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
+       return VK_SUCCESS;
+    default:
+diff --git a/src/intel/vulkan/anv_instance.c b/src/intel/vulkan/anv_instance.c
+index c623279..bd89aa6 100644
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -57,6 +57,9 @@ static const struct vk_instance_extension_table instance_extensions = {
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface                      = true,
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   .EXT_metal_surface                        = true,
++#endif
+ #ifdef VK_USE_PLATFORM_XCB_KHR
+    .KHR_xcb_surface                          = true,
+ #endif
+diff --git a/src/intel/vulkan/anv_kmd_backend.c b/src/intel/vulkan/anv_kmd_backend.c
+index 8ce882b..7579323 100644
+--- a/src/intel/vulkan/anv_kmd_backend.c
++++ b/src/intel/vulkan/anv_kmd_backend.c
+@@ -30,10 +30,15 @@ const struct anv_kmd_backend *
+ anv_kmd_backend_get(enum intel_kmd_type type)
+ {
+    switch (type) {
++#ifdef __APPLE__
++   case INTEL_KMD_TYPE_NMX_XE:
++      return anv_nmx_xe_kmd_backend_get();
++#else
+    case INTEL_KMD_TYPE_I915:
+       return anv_i915_kmd_backend_get();
+    case INTEL_KMD_TYPE_XE:
+       return anv_xe_kmd_backend_get();
++#endif
+    case INTEL_KMD_TYPE_STUB:
+       return anv_stub_kmd_backend_get();
+    default:
+diff --git a/src/intel/vulkan/anv_kmd_backend.h b/src/intel/vulkan/anv_kmd_backend.h
+index a1223fe..e914351 100644
+--- a/src/intel/vulkan/anv_kmd_backend.h
++++ b/src/intel/vulkan/anv_kmd_backend.h
+@@ -135,4 +135,5 @@ const struct anv_kmd_backend *anv_kmd_backend_get(enum intel_kmd_type type);
+ /* Internal functions, should only be called by anv_kmd_backend_get() */
+ const struct anv_kmd_backend *anv_i915_kmd_backend_get(void);
+ const struct anv_kmd_backend *anv_xe_kmd_backend_get(void);
++const struct anv_kmd_backend *anv_nmx_xe_kmd_backend_get(void);
+ const struct anv_kmd_backend *anv_stub_kmd_backend_get(void);
+diff --git a/src/intel/vulkan/anv_perf.c b/src/intel/vulkan/anv_perf.c
+index 4e3dc23..6842d62 100644
+--- a/src/intel/vulkan/anv_perf.c
++++ b/src/intel/vulkan/anv_perf.c
+@@ -374,6 +374,7 @@ anv_device_perf_get_queue_context_or_exec_queue_id(struct anv_queue *queue)
+                                  queue->context_id : device->context_id;
+       break;
+    case INTEL_KMD_TYPE_XE:
++   case INTEL_KMD_TYPE_NMX_XE:
+       context_or_exec_queue_id = queue->exec_queue_id;
+       break;
+    default:
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index b922288..91476c4 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -25,7 +25,9 @@
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+ 
++#ifndef __APPLE__
+ #include <xf86drm.h>
++#endif
+ #include <fcntl.h>
+ #ifdef MAJOR_IN_SYSMACROS
+ #include <sys/sysmacros.h>
+@@ -3008,6 +3010,13 @@ anv_physical_device_try_create(struct vk_instance *vk_instance,
+                                struct _drmDevice *drm_device,
+                                struct vk_physical_device **out)
+ {
++#ifdef __APPLE__
++   /* macOS uses IOKit NMIntelXeDRM enumeration instead of Linux DRM nodes. */
++   (void)vk_instance;
++   (void)drm_device;
++   (void)out;
++   return VK_ERROR_INCOMPATIBLE_DRIVER;
++#else
+    struct anv_instance *instance =
+       container_of(vk_instance, struct anv_instance, vk);
+ 
+@@ -3361,6 +3370,7 @@ fail_fd:
+    if (master_fd != -1)
+       close(master_fd);
+    return result;
++#endif
+ }
+ 
+ void
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 1e109cf..e33ae26 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -2648,6 +2648,9 @@ struct anv_device {
+     union {
+        uint32_t                                 context_id; /* i915 */
+        uint32_t                                 vm_id; /* Xe */
++#ifdef __APPLE__
++       void *                                   nmx_client; /* NMIntelXeDRM */
++#endif
+     };
+     int                                         fd;
+ 
+diff --git a/src/intel/vulkan/anv_queue.c b/src/intel/vulkan/anv_queue.c
+index d19f824..88d4c39 100644
+--- a/src/intel/vulkan/anv_queue.c
++++ b/src/intel/vulkan/anv_queue.c
+@@ -29,6 +29,9 @@
+ 
+ #include "i915/anv_queue.h"
+ #include "xe/anv_queue.h"
++#ifdef __APPLE__
++#include "nmx_xe/nmx_xe_anv.h"
++#endif
+ 
+ #include "vk_common_entrypoints.h"
+ 
+@@ -38,10 +41,15 @@ anv_create_engine(struct anv_device *device,
+                   const VkDeviceQueueCreateInfo *pCreateInfo)
+ {
+    switch (device->info->kmd_type) {
++#ifdef __APPLE__
++   case INTEL_KMD_TYPE_NMX_XE:
++      return anv_nmx_xe_create_engine(device, queue, pCreateInfo);
++#else
+    case INTEL_KMD_TYPE_I915:
+       return anv_i915_create_engine(device, queue, pCreateInfo);
+    case INTEL_KMD_TYPE_XE:
+       return anv_xe_create_engine(device, queue, pCreateInfo);
++#endif
+    default:
+       UNREACHABLE("Missing");
+       return VK_ERROR_UNKNOWN;
+@@ -53,12 +61,18 @@ anv_destroy_engine(struct anv_queue *queue)
+ {
+    struct anv_device *device = queue->device;
+    switch (device->info->kmd_type) {
++#ifdef __APPLE__
++   case INTEL_KMD_TYPE_NMX_XE:
++      anv_nmx_xe_destroy_engine(device, queue);
++      break;
++#else
+    case INTEL_KMD_TYPE_I915:
+       anv_i915_destroy_engine(device, queue);
+       break;
+    case INTEL_KMD_TYPE_XE:
+       anv_xe_destroy_engine(device, queue);
+       break;
++#endif
+    default:
+       UNREACHABLE("Missing");
+    }
+diff --git a/src/intel/vulkan/anv_wsi.c b/src/intel/vulkan/anv_wsi.c
+index 6caba7c..091277d 100644
+--- a/src/intel/vulkan/anv_wsi.c
++++ b/src/intel/vulkan/anv_wsi.c
+@@ -50,7 +50,11 @@ anv_init_wsi(struct anv_physical_device *physical_device)
+                             physical_device->master_fd,
+                             &physical_device->drirc.options,
+                             &(struct wsi_device_options){
++#ifdef VK_USE_PLATFORM_METAL_EXT
++                               .sw_device = true,
++#else
+                                .sw_device = false,
++#endif
+                                .emulate_24as32 = true,
+                             });
+    if (result != VK_SUCCESS)
+@@ -67,7 +71,9 @@ anv_init_wsi(struct anv_physical_device *physical_device)
+ 
+    physical_device->vk.wsi_device = wsi_device;
+ 
++#ifndef __APPLE__
+    wsi_device_setup_syncobj_fd(wsi_device, physical_device->local_fd);
++#endif
+ 
+    return VK_SUCCESS;
+ }
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+index 21725fd..b929320 100644
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -289,6 +289,14 @@ endif
+ 
+ anv_deps += idep_intel_driver_ds_headers
+ 
++if host_machine.system() == 'darwin'
++  libanv_files += files(
++    'nmx_xe/anv_nmx_xe_backend.c',
++    'nmx_xe/nvmtl_exports.c',
++    'nmx_xe/nmx_xe_anv.h',
++  )
++endif
++
+ libanv_common = static_library(
+   'anv_common',
+   [
+@@ -299,12 +307,25 @@ libanv_common = static_library(
+     inc_include, inc_src, inc_intel,
+     inc_util,
+   ],
+-  c_args : anv_flags,
++  c_args : anv_flags + (host_machine.system() == 'darwin' ? [
++    '-I/Users/bishal/.gemini/antigravity/scratch/intel-xe-metal-driver/xe-metal-driver/include',
++    '-I/Users/bishal/.gemini/antigravity/scratch/intel-xe-metal-driver/xe-metal-driver/mesa_anv',
++  ] : []),
+   cpp_args : anv_cpp_flags,
+   gnu_symbol_visibility : 'hidden',
+   dependencies : anv_deps
+ )
+ 
++anv_darwin_link_args = []
++if host_machine.system() == 'darwin'
++  anv_darwin_link_args += [
++    '/Users/bishal/.gemini/antigravity/scratch/intel-xe-metal-driver/xe-metal-driver/build/libnmx_xe_anv_glue.a',
++    '/Users/bishal/.gemini/antigravity/scratch/intel-xe-metal-driver/xe-metal-driver/build/libnmx_xe_client.a',
++    '-framework', 'IOKit',
++    '-framework', 'CoreFoundation',
++  ]
++endif
++
+ libvulkan_intel = shared_library(
+   'vulkan_intel',
+   [files('anv_gem.c'), anv_entrypoints[0], bvh_spv],
+@@ -325,7 +346,10 @@ libvulkan_intel = shared_library(
+   ],
+   c_args : anv_flags,
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections],
++  link_args : [vulkan_icd_link_args, ld_args_build_id, ld_args_bsymbolic, ld_args_gc_sections, anv_darwin_link_args],
++  # macOS: generated entrypoint tables reference optional entrypoints weakly;
++  # Mach-O ld64 requires b_lundef=false (same pattern as lavapipe and NVK).
++  override_options : ['b_lundef=@0@'.format(host_machine.system() == 'darwin' ? 'false' : get_option('b_lundef').to_string())],
+   link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index a24d9d3..4f477df 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -73,7 +73,7 @@ if with_platform_macos
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+   vulkan_wsi_deps += dependency(
+     'appleframeworks',
+-    modules : ['QuartzCore', 'Metal']
++    modules : ['QuartzCore', 'Metal', 'CoreGraphics']
+   )
+ endif
+ 
+diff --git a/src/vulkan/runtime/vk_image.c b/src/vulkan/runtime/vk_image.c
+index 474cd41..8df792f 100644
+--- a/src/vulkan/runtime/vk_image.c
++++ b/src/vulkan/runtime/vk_image.c
+@@ -111,9 +111,7 @@ vk_image_init(struct vk_device *device,
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->wsi_legacy_scanout = wsi_info && wsi_info->scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
+    image->drm_format_mod = ((1ULL << 56) - 1) /* DRM_FORMAT_MOD_INVALID */;
+-#endif
+ 
+ #ifdef VK_USE_PLATFORM_ANDROID_KHR
+    if (image->external_handle_types &
+@@ -196,7 +194,6 @@ vk_image_destroy(struct vk_device *device,
+    vk_object_free(device, alloc, image);
+ }
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+                                                  VkImage _image,
+@@ -212,7 +209,6 @@ vk_common_GetImageDrmFormatModifierPropertiesEXT(UNUSED VkDevice device,
+ 
+    return VK_SUCCESS;
+ }
+-#endif
+ 
+ VKAPI_ATTR void VKAPI_CALL
+ vk_common_GetImageSubresourceLayout(VkDevice _device, VkImage _image,
+diff --git a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime/vk_image.h
+index 4518281..81d8192 100644
+--- a/src/vulkan/runtime/vk_image.h
++++ b/src/vulkan/runtime/vk_image.h
+@@ -80,7 +80,7 @@ struct vk_image {
+    /* wsi_image_create_info::scanout */
+    bool wsi_legacy_scanout;
+ 
+-#if DETECT_OS_LINUX || DETECT_OS_BSD
++#if DETECT_OS_LINUX || DETECT_OS_BSD || DETECT_OS_HAIKU || DETECT_OS_APPLE
+    /* VK_EXT_drm_format_modifier
+     *
+     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
