@@ -40,6 +40,7 @@
 #include "nmx_xe_core.h"
 #include "nmx_xe_iosurface.h"
 #include "nmx_xe_tgl_regs.h"
+#include "nmx_xe_elsp.h"
 #include "nmx_xe_uc.h"
 
 #define NMXE_LOG(fmt, ...) IOLog("NMIntelXeDRM: " fmt "\n", ##__VA_ARGS__)
@@ -201,6 +202,8 @@ struct XeSlot {
     uint8_t eu_count;
     bool eu_count_probed;
     uint32_t engine_mask;
+    xe::elsp::GucBootState guc_state;
+    bool huc_authenticated;
     BOEntry bos[kMaxBOs];
     BOMapEntry maps[kMaxMaps];
     HandleEntry vms[kMaxHandles];
@@ -1148,22 +1151,46 @@ public:
 
 OSDefineMetaClassAndStructors(NMIntelXeDRMDevice, IOService)
 
-static bool probeBar0FusesReadOnly(IOPCIDevice *pci, uint8_t *outEuCount, uint32_t *outEngineMask) {
-    if (!pci || !outEuCount || !outEngineMask) return false;
-    *outEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
-    *outEngineMask = xe::tgl::kDefaultTglEngineMask;
+static const char *gucStateName(xe::elsp::GucBootState st) {
+    switch (st) {
+        case xe::elsp::GucBootState::Ready:   return "ready";
+        case xe::elsp::GucBootState::Loading: return "loading";
+        case xe::elsp::GucBootState::Reset:   return "reset";
+        case xe::elsp::GucBootState::Error:   return "error";
+        case xe::elsp::GucBootState::Invalid:
+        default:                              return "unprobed";
+    }
+}
+
+struct Bar0ProbeResult {
+    uint8_t eu_count;
+    bool eu_count_probed;
+    uint32_t engine_mask;
+    xe::elsp::GucBootState guc_state;
+    bool huc_authenticated;
+};
+
+static bool probeBar0FusesReadOnly(IOPCIDevice *pci, Bar0ProbeResult *out) {
+    if (!pci || !out) return false;
+    *out = {
+        (uint8_t)xe::tgl::kDefaultTglGt2EuCount,
+        false,
+        xe::tgl::kDefaultTglEngineMask,
+        xe::elsp::GucBootState::Invalid,
+        false,
+    };
 
     // Read-only check: require BIOS/firmware to have already enabled Memory Space.
     // Never write PCI config space or enable bus mastering here.
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
     if ((cmd & kIOPCICommandMemorySpace) == 0) {
-        NMXE_LOG("BAR0 fuse probe skipped: PCI memory space disabled (cmd=0x%04x)", (unsigned)cmd);
+        NMXE_LOG("BAR0 probe skipped: PCI memory space disabled (cmd=0x%04x)", (unsigned)cmd);
         return false;
     }
 
     IOMemoryMap *bar0Map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
     if (!bar0Map) {
-        NMXE_LOG("BAR0 fuse probe skipped: mapDeviceMemoryWithRegister(BAR0) returned null");
+        NMXE_LOG("BAR0 probe skipped: mapDeviceMemoryWithRegister(BAR0) returned null");
         return false;
     }
 
@@ -1183,10 +1210,16 @@ static bool probeBar0FusesReadOnly(IOPCIDevice *pci, uint8_t *outEuCount, uint32
             rd32(xe::tgl::kRegFuseL3Disable),
             rd32(xe::tgl::kRegMediaDisable),
         };
-        probed = xe::tgl::resolveTglEuCount(fuseStatus, fuses, outEuCount);
-        (void)xe::tgl::resolveTglEngineMask(fuseStatus, fuses[4], outEngineMask);
+        uint32_t gucStatus = rd32(xe::elsp::kRegGucStatus);
+        uint32_t hucStatus2 = rd32(xe::elsp::kRegHucStatus2);
+
+        probed = xe::tgl::resolveTglEuCount(fuseStatus, fuses, &out->eu_count);
+        out->eu_count_probed = probed;
+        (void)xe::tgl::resolveTglEngineMask(fuseStatus, fuses[4], &out->engine_mask);
+        out->guc_state = xe::elsp::decodeGucStatus(gucStatus);
+        out->huc_authenticated = xe::elsp::isHucAuthenticated(hucStatus2);
     } else {
-        NMXE_LOG("BAR0 fuse probe skipped: invalid map (va=%p len=%llu)", (void *)va, (unsigned long long)len);
+        NMXE_LOG("BAR0 probe skipped: invalid map (va=%p len=%llu)", (void *)va, (unsigned long long)len);
     }
     bar0Map->release();
     return probed;
@@ -1204,13 +1237,17 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         return false;
     }
 
-    // Opt-in read-only BAR0 fuse probe (default OFF to keep host software-only mode untouched).
-    uint8_t probedEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
-    uint32_t probedEngineMask = xe::tgl::kDefaultTglEngineMask;
-    bool euCountProbed = false;
+    // Opt-in read-only BAR0 fuse + GuC/HuC telemetry probe (default OFF).
+    Bar0ProbeResult probe = {
+        (uint8_t)xe::tgl::kDefaultTglGt2EuCount,
+        false,
+        xe::tgl::kDefaultTglEngineMask,
+        xe::elsp::GucBootState::Invalid,
+        false,
+    };
     char mmioArg[8];
     if (PE_parse_boot_argn("-nmxemmio", mmioArg, sizeof(mmioArg))) {
-        euCountProbed = probeBar0FusesReadOnly(pci, &probedEuCount, &probedEngineMask);
+        (void)probeBar0FusesReadOnly(pci, &probe);
     }
 
     auto *staged = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
@@ -1237,9 +1274,11 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         XeSlot &sl = gSlots[s];
         bzero(&sl, sizeof(sl));
         sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes; sl.stagedVm = staged;
-        sl.eu_count = probedEuCount;
-        sl.eu_count_probed = euCountProbed;
-        sl.engine_mask = probedEngineMask;
+        sl.eu_count = probe.eu_count;
+        sl.eu_count_probed = probe.eu_count_probed;
+        sl.engine_mask = probe.engine_mask;
+        sl.guc_state = probe.guc_state;
+        sl.huc_authenticated = probe.huc_authenticated;
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1264,12 +1303,14 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     IOLockLock(gLock);
     gSlots[s].cardNode = card; gSlots[s].renderNode = render;
     IOLockUnlock(gLock);
-    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB, eu_count=%u %s, engine_mask=0x%x)",
+    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB, eu_count=%u %s, engine_mask=0x%x, guc=%s, huc_auth=%u)",
              info.vendor_id, info.device_id, uniqueBuf, s, kRenderMinorBase + s,
              (unsigned long long)(gGlobalBudgetBytes / kMiB),
-             (unsigned)probedEuCount,
-             euCountProbed ? "probed" : "fallback",
-             (unsigned)probedEngineMask);
+             (unsigned)probe.eu_count,
+             probe.eu_count_probed ? "probed" : "fallback",
+             (unsigned)probe.engine_mask,
+             gucStateName(probe.guc_state),
+             (unsigned)probe.huc_authenticated);
     registerService();
     return true;
 }

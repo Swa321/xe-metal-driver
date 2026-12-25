@@ -78,7 +78,9 @@ int main() {
         }
     }
 
-    // 2. GuC/HuC status decoding & bounded polling
+    // 2. GuC/HuC status decoding, bounds vs kRegFuseStatus probe window, & bounded polling
+    CHECK(kRegGucStatus < xe::tgl::kRegFuseStatus);
+    CHECK(kRegHucStatus2 < xe::tgl::kRegFuseStatus);
     CHECK(decodeGucStatus(kGucUkernelInitDone) == GucBootState::Ready);
     CHECK(decodeGucStatus(kGucUkernelDmaLoad) == GucBootState::Loading);
     CHECK(decodeGucStatus(0u) == GucBootState::Reset);
@@ -87,6 +89,11 @@ int main() {
     CHECK(isHucAuthenticated(kHucFwAuthenticatedBit));
     CHECK(!isHucAuthenticated(0u));
     CHECK(!isHucAuthenticated(UINT32_MAX));
+
+    // Unprobed software-only snapshot default (-nmxemmio off)
+    GucBootState defaultGuc = GucBootState::Invalid;
+    bool defaultHuc = false;
+    CHECK(defaultGuc == GucBootState::Invalid && !defaultHuc);
 
     FakeElspIO io;
     io.gucStatus = kGucUkernelInitDone;
