@@ -69,6 +69,11 @@ add_executable(test_elsp_guc tests/test_elsp_guc.cpp)
 target_include_directories(test_elsp_guc PRIVATE include)
 add_test(NAME elsp_guc COMMAND test_elsp_guc)
 
+# Unit tests: Tiger Lake Gen12 4-level PPGTT/GGTT & RCS0 LRC image builder
+add_executable(test_pgtable_lrc tests/test_pgtable_lrc.cpp)
+target_include_directories(test_pgtable_lrc PRIVATE include)
+add_test(NAME pgtable_lrc COMMAND test_pgtable_lrc)
+
 # Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
 if(APPLE)
   find_library(FW_FOUNDATION Foundation REQUIRED)
