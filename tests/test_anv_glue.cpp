@@ -47,6 +47,38 @@ int main() {
     struct nmx_xe_exec ex{};
     CHECK(nmx_anv_queue_exec_stub(nullptr, &ex) == -EINVAL);
 
+    // 4. errno -> VkResult status mapping
+    CHECK(nmx_anv_errno_to_vk_status(0) == NMX_ANV_VK_OK);
+    CHECK(nmx_anv_errno_to_vk_status(-ENOTSUP) == NMX_ANV_VK_FEATURE_NOT_PRESENT);
+    CHECK(nmx_anv_errno_to_vk_status(-ENOMEM) == NMX_ANV_VK_OUT_OF_MEMORY);
+    CHECK(nmx_anv_errno_to_vk_status(-ENOSPC) == NMX_ANV_VK_OUT_OF_MEMORY);
+    CHECK(nmx_anv_errno_to_vk_status(-EINVAL) == NMX_ANV_VK_INIT_FAILED);
+    CHECK(nmx_anv_errno_to_vk_status(-ENOENT) == NMX_ANV_VK_INIT_FAILED);
+    CHECK(nmx_anv_errno_to_vk_status(-EPERM) == NMX_ANV_VK_INIT_FAILED);
+    CHECK(nmx_anv_errno_to_vk_status(-EBUSY) == NMX_ANV_VK_INIT_FAILED);
+    CHECK(nmx_anv_errno_to_vk_status(-ENXIO) == NMX_ANV_VK_DEVICE_LOST);
+    CHECK(nmx_anv_errno_to_vk_status(-EIO) == NMX_ANV_VK_DEVICE_LOST);
+
+    // 5. nmx_anv_vm_bind_batch() bounds & validation checks
+    struct nmx_xe_vm_bind_entry e{};
+    e.op = NMX_XE_VM_BIND_MAP;
+    e.bo_handle = 1;
+    e.gpu_va = 0x100000ull;
+    e.size_bytes = 4096ull;
+    CHECK(nmx_anv_vm_bind_batch(nullptr, 1, &e, 1, 0, 0) == -EINVAL);
+    CHECK(nmx_anv_vm_bind_batch((nmx_xe_client_t *)0x1, 0, &e, 1, 0, 0) == -EINVAL);
+    CHECK(nmx_anv_vm_bind_batch((nmx_xe_client_t *)0x1, 1, nullptr, 1, 0, 0) == -EINVAL);
+    CHECK(nmx_anv_vm_bind_batch((nmx_xe_client_t *)0x1, 1, &e, 0, 0, 0) == -EINVAL);
+    CHECK(nmx_anv_vm_bind_batch((nmx_xe_client_t *)0x1, 1, &e, NMX_XE_MAX_BIND_OPS + 1u, 0, 0) == -EINVAL);
+    e.size_bytes = 123ull;  // unaligned -> caught before touching client handle
+    CHECK(nmx_anv_vm_bind_batch((nmx_xe_client_t *)0x1, 1, &e, 1, 0, 0) == -EINVAL);
+
+    // 6. nmx_anv_queue_exec_stub() rejects invalid exec request before touching client handle
+    ex.queue_id = 0; ex.num_batch_addrs = 1; ex.batch_addrs_ptr = 0x1000ull;
+    CHECK(nmx_anv_queue_exec_stub((nmx_xe_client_t *)0x1, &ex) == -EINVAL);
+    ex.queue_id = 1; ex.num_batch_addrs = NMX_XE_MAX_BATCHES + 1u;
+    CHECK(nmx_anv_queue_exec_stub((nmx_xe_client_t *)0x1, &ex) == -EINVAL);
+
     std::printf("PASS: test_anv_glue\n");
     return 0;
 }

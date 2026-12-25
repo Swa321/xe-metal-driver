@@ -98,6 +98,24 @@ nmx_gem_mmap(struct anv_device *device, struct anv_bo *bo,
 }
 
 static VkResult
+nmx_rc_to_vk(int rc)
+{
+   switch (nmx_anv_errno_to_vk_status(rc)) {
+   case NMX_ANV_VK_OK:
+      return VK_SUCCESS;
+   case NMX_ANV_VK_FEATURE_NOT_PRESENT:
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   case NMX_ANV_VK_OUT_OF_MEMORY:
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   case NMX_ANV_VK_INIT_FAILED:
+      return VK_ERROR_INITIALIZATION_FAILED;
+   case NMX_ANV_VK_DEVICE_LOST:
+   default:
+      return VK_ERROR_DEVICE_LOST;
+   }
+}
+
+static VkResult
 nmx_vm_bind(struct anv_device *device,
             struct anv_sparse_submission *submit,
             enum anv_vm_bind_flags flags)
@@ -106,8 +124,45 @@ nmx_vm_bind(struct anv_device *device,
    nmx_xe_client_t *c = get_client(device);
    if (!c || !submit)
       return VK_ERROR_DEVICE_LOST;
-   /* Sparse multi-op binding lands with Stage 5 HW PPGTT. */
-   return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (submit->binds_len < 0 || (uint32_t)submit->binds_len > NMX_XE_MAX_BIND_OPS)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (submit->binds_len == 0)
+      return VK_SUCCESS;
+   if (!submit->binds)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   const uint32_t count = (uint32_t)submit->binds_len;
+   struct nmx_xe_vm_bind_entry *entries =
+      (struct nmx_xe_vm_bind_entry *)calloc(count, sizeof(*entries));
+   if (!entries)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const struct anv_vm_bind *b = &submit->binds[i];
+      uint64_t gpu_va = intel_48b_address(b->address);
+      if (b->op == ANV_VM_BIND && b->bo) {
+         entries[i].op = NMX_XE_VM_BIND_MAP;
+         entries[i].bo_handle = b->bo->gem_handle;
+         entries[i].bo_offset = b->bo_offset;
+         entries[i].gpu_va = gpu_va;
+         entries[i].size_bytes = b->size;
+      } else if (b->op == ANV_VM_UNBIND || (b->op == ANV_VM_BIND && !b->bo)) {
+         /* Sparse NULL bindings (anv_CreateDevice / sparse heaps) map to UNMAP. */
+         entries[i].op = NMX_XE_VM_BIND_UNMAP;
+         entries[i].bo_handle = 0;
+         entries[i].bo_offset = 0;
+         entries[i].gpu_va = gpu_va;
+         entries[i].size_bytes = b->size;
+      } else {
+         /* ANV_VM_UNBIND_ALL awaits multi-range unbind support. */
+         free(entries);
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      }
+   }
+
+   int rc = nmx_anv_vm_bind_batch(c, device->vm_id, entries, count, 0, 0);
+   free(entries);
+   return nmx_rc_to_vk(rc);
 }
 
 static VkResult
@@ -117,8 +172,8 @@ nmx_vm_bind_bo(struct anv_device *device, struct anv_bo *bo)
    if (!c || !bo)
       return VK_ERROR_DEVICE_LOST;
    int rc = nmx_anv_vm_bind_bo(c, device->vm_id, bo->gem_handle, 0,
-                               bo->offset, bo->size, 0, 0);
-   return rc == 0 ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                               intel_48b_address(bo->offset), bo->size, 0, 0);
+   return nmx_rc_to_vk(rc);
 }
 
 static VkResult
@@ -127,9 +182,10 @@ nmx_vm_unbind_bo(struct anv_device *device, struct anv_bo *bo)
    nmx_xe_client_t *c = get_client(device);
    if (!c || !bo)
       return VK_ERROR_DEVICE_LOST;
-   int rc = nmx_anv_vm_unbind_range(c, device->vm_id, bo->offset, bo->size,
+   int rc = nmx_anv_vm_unbind_range(c, device->vm_id,
+                                    intel_48b_address(bo->offset), bo->size,
                                     0, 0);
-   return rc == 0 ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+   return nmx_rc_to_vk(rc);
 }
 
 static VkResult
@@ -146,8 +202,6 @@ nmx_queue_exec_locked(struct anv_queue *queue,
 {
    (void)wait_count;
    (void)waits;
-   (void)cmd_buffer_count;
-   (void)cmd_buffers;
    (void)signal_count;
    (void)signals;
    (void)perf_query_pool;
@@ -155,8 +209,45 @@ nmx_queue_exec_locked(struct anv_queue *queue,
    (void)utrace_submit;
    if (!queue || !queue->device || !queue->device->nmx_client)
       return VK_ERROR_DEVICE_LOST;
-   /* Stage 5 GT/CS batch submission wired to NMX_XE_IOC_EXEC. */
-   return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (queue->exec_queue_id == 0)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (cmd_buffer_count > NMX_XE_MAX_BATCHES)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (cmd_buffer_count > 0 && !cmd_buffers)
+      return VK_ERROR_INITIALIZATION_FAILED;
+
+   struct anv_device *device = queue->device;
+   nmx_xe_client_t *c = get_client(device);
+   uint64_t batch_addrs[NMX_XE_MAX_BATCHES] = { 0 };
+   uint32_t num_batches = 0;
+
+   for (uint32_t i = 0; i < cmd_buffer_count; i++) {
+      struct anv_cmd_buffer *cb = cmd_buffers[i];
+      if (!cb || list_is_empty(&cb->batch_bos))
+         return VK_ERROR_INITIALIZATION_FAILED;
+      struct anv_batch_bo *first_bo =
+         list_first_entry(&cb->batch_bos, struct anv_batch_bo, link);
+      if (!first_bo || !first_bo->bo)
+         return VK_ERROR_INITIALIZATION_FAILED;
+      batch_addrs[num_batches++] = first_bo->bo->offset;
+   }
+
+   if (num_batches == 0) {
+      if (!device->trivial_batch_bo)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      batch_addrs[num_batches++] = device->trivial_batch_bo->offset;
+   }
+
+   struct nmx_xe_exec req = { 0 };
+   req.queue_id = queue->exec_queue_id;
+   req.num_batch_addrs = num_batches;
+   req.batch_addrs_ptr = (uint64_t)(uintptr_t)batch_addrs;
+   req.num_syncs = 0;
+   req.flags = 0;
+   req.syncs_ptr = 0;
+
+   int rc = nmx_anv_queue_exec_stub(c, &req);
+   return nmx_rc_to_vk(rc);
 }
 
 static VkResult

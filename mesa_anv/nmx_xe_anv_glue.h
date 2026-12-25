@@ -34,6 +34,21 @@ int nmx_anv_gem_close(nmx_xe_client_t *c, uint32_t handle);
 int nmx_anv_gem_mmap(nmx_xe_client_t *c, uint32_t handle, uint64_t offset, uint64_t size,
                      int read_only, uint64_t *out_user_addr);
 int nmx_anv_gem_munmap(nmx_xe_client_t *c, uint32_t handle, uint64_t user_addr);
+// Transport-agnostic status matching VkResult values (keeps nmx_xe_anv_glue free of Vulkan headers).
+enum nmx_anv_vk_status {
+    NMX_ANV_VK_OK = 0,
+    NMX_ANV_VK_FEATURE_NOT_PRESENT = 1,
+    NMX_ANV_VK_OUT_OF_MEMORY = 2,
+    NMX_ANV_VK_INIT_FAILED = 3,
+    NMX_ANV_VK_DEVICE_LOST = 4
+};
+
+enum nmx_anv_vk_status nmx_anv_errno_to_vk_status(int rc);
+
+int nmx_anv_vm_bind_batch(nmx_xe_client_t *c, uint32_t vm_id,
+                          const struct nmx_xe_vm_bind_entry *entries,
+                          uint32_t num_entries,
+                          uint32_t sync_out_handle, uint64_t sync_out_value);
 int nmx_anv_vm_bind_bo(nmx_xe_client_t *c, uint32_t vm_id, uint32_t handle,
                        uint64_t bo_offset, uint64_t gpu_va, uint64_t size,
                        uint32_t sync_out_handle, uint64_t sync_out_value);

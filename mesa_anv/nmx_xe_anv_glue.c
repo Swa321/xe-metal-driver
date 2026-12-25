@@ -62,6 +62,49 @@ int nmx_anv_gem_munmap(nmx_xe_client_t *c, uint32_t handle, uint64_t user_addr) 
     return nmx_xe_client_bo_unmap(c, &req);
 }
 
+enum nmx_anv_vk_status nmx_anv_errno_to_vk_status(int rc) {
+    switch (rc) {
+    case 0:
+        return NMX_ANV_VK_OK;
+    case -ENOTSUP:
+        return NMX_ANV_VK_FEATURE_NOT_PRESENT;
+    case -ENOMEM:
+    case -ENOSPC:
+        return NMX_ANV_VK_OUT_OF_MEMORY;
+    case -EINVAL:
+    case -ENOENT:
+    case -EPERM:
+    case -EBUSY:
+        return NMX_ANV_VK_INIT_FAILED;
+    default:
+        return NMX_ANV_VK_DEVICE_LOST;
+    }
+}
+
+int nmx_anv_vm_bind_batch(nmx_xe_client_t *c, uint32_t vm_id,
+                          const struct nmx_xe_vm_bind_entry *entries,
+                          uint32_t num_entries,
+                          uint32_t sync_out_handle, uint64_t sync_out_value) {
+    if (!c || !entries || vm_id == 0 || num_entries == 0 || num_entries > NMX_XE_MAX_BIND_OPS) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < num_entries; i++) {
+        if (nmx_xe_validate_vm_bind_entry(&entries[i]) != 0) {
+            return -EINVAL;
+        }
+    }
+    struct nmx_xe_vm_bind req = {0};
+    req.vm_id = vm_id;
+    req.num_entries = num_entries;
+    req.entries_ptr = (uint64_t)(uintptr_t)entries;
+    req.sync_out_handle = sync_out_handle;
+    req.sync_out_value = sync_out_value;
+    if (nmx_xe_validate_vm_bind(&req) != 0) {
+        return -EINVAL;
+    }
+    return nmx_xe_client_vm_bind(c, &req);
+}
+
 int nmx_anv_vm_bind_bo(nmx_xe_client_t *c, uint32_t vm_id, uint32_t handle,
                        uint64_t bo_offset, uint64_t gpu_va, uint64_t size,
                        uint32_t sync_out_handle, uint64_t sync_out_value) {

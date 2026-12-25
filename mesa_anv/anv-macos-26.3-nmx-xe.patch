@@ -467,14 +467,14 @@ diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
 index 1e109cf..e33ae26 100644
 --- a/src/intel/vulkan/anv_private.h
 +++ b/src/intel/vulkan/anv_private.h
-@@ -2648,6 +2648,9 @@ struct anv_device {
+@@ -2651,6 +2651,9 @@ struct anv_device {
      union {
         uint32_t                                 context_id; /* i915 */
         uint32_t                                 vm_id; /* Xe */
-+#ifdef __APPLE__
-+       void *                                   nmx_client; /* NMIntelXeDRM */
-+#endif
      };
++#ifdef __APPLE__
++    void *                                      nmx_client; /* NMIntelXeDRM */
++#endif
      int                                         fd;
  
 diff --git a/src/intel/vulkan/anv_queue.c b/src/intel/vulkan/anv_queue.c
