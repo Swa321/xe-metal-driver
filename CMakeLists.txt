@@ -64,6 +64,11 @@ add_executable(test_iosurface_bridge tests/test_iosurface_bridge.cpp)
 target_include_directories(test_iosurface_bridge PRIVATE include)
 add_test(NAME iosurface_bridge COMMAND test_iosurface_bridge)
 
+# Unit tests: Tiger Lake Gen12 GuC/HuC status & collision-free ELSP/CSB helpers
+add_executable(test_elsp_guc tests/test_elsp_guc.cpp)
+target_include_directories(test_elsp_guc PRIVATE include)
+add_test(NAME elsp_guc COMMAND test_elsp_guc)
+
 # Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
 if(APPLE)
   find_library(FW_FOUNDATION Foundation REQUIRED)
