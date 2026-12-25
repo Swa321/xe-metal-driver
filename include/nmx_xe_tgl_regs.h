@@ -111,6 +111,22 @@ static inline bool decodeTglGT2Fuses(const uint32_t fuses[5], GtTopology *out) {
     return true;
 }
 
+static constexpr uint32_t kDefaultTglGt2EuCount = 96u;
+
+// Resolves EU count from Display v12 FUSE_STATUS (0x42000) + GT fuse array (fuses[0..4]).
+// Returns true when live fuses were ready and decoded; false when falling back safely
+// (e.g. software-only mode with no mapped BAR0, unready fuse status, or invalid fuses).
+static inline bool resolveTglEuCount(uint32_t fuseStatus, const uint32_t fuses[5], uint8_t *outEuCount) {
+    if (!outEuCount) return false;
+    *outEuCount = (uint8_t)kDefaultTglGt2EuCount;
+    if (!fuses || fuseStatus == UINT32_MAX) return false;
+    if ((fuseStatus & kFuseStatusReadyMask) != kFuseStatusReadyMask) return false;
+    GtTopology gt{};
+    if (!decodeTglGT2Fuses(fuses, &gt) || gt.eus == 0 || gt.eus > 255u) return false;
+    *outEuCount = (uint8_t)gt.eus;
+    return true;
+}
+
 // --- Tiger Lake CSB intake (verified: WhateverXe kern_tgl_csb.hpp, Intel TGL PRM vol.8) ---
 static constexpr uint32_t kCsbCapacity = 12u;
 static constexpr uint32_t kCsbResetIndex = kCsbCapacity - 1u;

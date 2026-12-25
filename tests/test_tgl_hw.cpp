@@ -59,6 +59,16 @@ int main() {
     uint32_t badMmio[5] = { 1u, 0x3Fu, 0x00u, 0x00u, UINT32_MAX };
     CHECK(!decodeTglGT2Fuses(badMmio, &gt));
 
+    // 1b. resolveTglEuCount(): live FUSE_STATUS + fuses vs safe software-only fallback
+    uint8_t euCount = 0;
+    CHECK(resolveTglEuCount(kFuseStatusReadyMask, tgl80, &euCount) && euCount == 80);
+    CHECK(resolveTglEuCount(kFuseStatusReadyMask, tgl96, &euCount) && euCount == 96);
+    CHECK(!resolveTglEuCount(0u, tgl80, &euCount) && euCount == kDefaultTglGt2EuCount);
+    CHECK(!resolveTglEuCount(0u, nullptr, &euCount) && euCount == kDefaultTglGt2EuCount);
+    CHECK(!resolveTglEuCount(UINT32_MAX, tgl80, &euCount) && euCount == kDefaultTglGt2EuCount);
+    CHECK(!resolveTglEuCount(kFuseStatusReadyMask, noVecs, &euCount) && euCount == kDefaultTglGt2EuCount);
+    CHECK(!resolveTglEuCount(kFuseStatusReadyMask, badMmio, &euCount) && euCount == kDefaultTglGt2EuCount);
+
     // 2. 48-bit PPGTT 4 KiB PTE / PDE helpers
     uint64_t pte = 0, phys = 0; bool wr = false;
     CHECK(encodePpgttPte(0x12345000ull, true, &pte));

@@ -38,6 +38,7 @@
 
 #include "nmx_xe_uapi.h"
 #include "nmx_xe_core.h"
+#include "nmx_xe_tgl_regs.h"
 #include "nmx_xe_uc.h"
 
 #define NMXE_LOG(fmt, ...) IOLog("NMIntelXeDRM: " fmt "\n", ##__VA_ARGS__)
@@ -196,6 +197,8 @@ struct XeSlot {
     uint32_t open_refs;
     uint32_t uc_refs;      // active NMIntelXeUserClient connections attached to this slot
     uint32_t sync_waiters;
+    uint8_t eu_count;
+    bool eu_count_probed;
     BOEntry bos[kMaxBOs];
     BOMapEntry maps[kMaxMaps];
     HandleEntry vms[kMaxHandles];
@@ -358,7 +361,7 @@ static void wakeAllSyncobjsLocked(IOLock *lock, HandleEntry *syncobjs) {
     }
 }
 
-static void fillDeviceInfo(const nm_drm_pciinfo &pci, struct nmx_xe_device_info *info) {
+static void fillDeviceInfo(const nm_drm_pciinfo &pci, uint8_t euCount, struct nmx_xe_device_info *info) {
     bzero(info, sizeof(*info));
     info->abi_major = NMX_XE_ABI_MAJOR;
     info->abi_minor = NMX_XE_ABI_MINOR;
@@ -369,7 +372,7 @@ static void fillDeviceInfo(const nm_drm_pciinfo &pci, struct nmx_xe_device_info 
     info->revision_id = pci.revision_id;
     info->display_ver = 12;
     info->gt_type = 2;
-    info->eu_count = 96;
+    info->eu_count = euCount;
     info->flags = 0;
     info->total_stolen_bytes = 60ull * 1024ull * 1024ull;
     info->usable_sysmem_bytes = gGlobalBudgetBytes;
@@ -511,6 +514,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
     IOLockLock(gLock);
     bool live = gSlots[s].used && !gSlots[s].gone;
     nm_drm_pciinfo pci = gSlots[s].pci;
+    uint8_t euCount = gSlots[s].eu_count;
     char unique[32];
     memcpy(unique, gSlots[s].unique, sizeof(unique));
     IOLockUnlock(gLock);
@@ -541,7 +545,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         return 0;
 
     case NMX_XE_IOC_DEVICE_INFO: {
-        fillDeviceInfo(pci, (struct nmx_xe_device_info *)data);
+        fillDeviceInfo(pci, euCount, (struct nmx_xe_device_info *)data);
         return 0;
     }
 
@@ -1062,6 +1066,8 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         XeSlot &sl = gSlots[s];
         bzero(&sl, sizeof(sl));
         sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes; sl.stagedVm = staged;
+        // Software-only mode (no BAR0 MMIO mapping yet): resolveTglEuCount falls back safely.
+        sl.eu_count_probed = xe::tgl::resolveTglEuCount(0u, nullptr, &sl.eu_count);
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1086,9 +1092,11 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     IOLockLock(gLock);
     gSlots[s].cardNode = card; gSlots[s].renderNode = render;
     IOLockUnlock(gLock);
-    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB)",
+    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB, eu_count=%u %s)",
              info.vendor_id, info.device_id, uniqueBuf, s, kRenderMinorBase + s,
-             (unsigned long long)(gGlobalBudgetBytes / kMiB));
+             (unsigned long long)(gGlobalBudgetBytes / kMiB),
+             (unsigned)gSlots[s].eu_count,
+             gSlots[s].eu_count_probed ? "probed" : "fallback");
     registerService();
     return true;
 }
@@ -1141,6 +1149,7 @@ class NMIntelXeUserClient : public IOUserClient {
     bool fRegisteredGlobal = false;
     int fSlot = -1;
     nm_drm_pciinfo fPci{};
+    uint8_t fEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
     IOLock *fLock = nullptr;
     ClientState *fState = nullptr;
     volatile uint32_t fClosed = 0;
@@ -1188,6 +1197,7 @@ bool NMIntelXeUserClient::start(IOService *provider) {
     if (ok) {
         fSlot = s;
         fPci = gSlots[s].pci;
+        fEuCount = gSlots[s].eu_count;
         gSlots[s].uc_refs++;
         gActiveUserClients++;
         fRegisteredGlobal = true;
@@ -1364,7 +1374,7 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
 
     switch (sel) {
     case NMX_XE_UC_SEL_DEVICE_INFO:
-        fillDeviceInfo(fPci, (struct nmx_xe_device_info *)outBuf);
+        fillDeviceInfo(fPci, fEuCount, (struct nmx_xe_device_info *)outBuf);
         return 0;
 
     case NMX_XE_UC_SEL_BO_CREATE: {
