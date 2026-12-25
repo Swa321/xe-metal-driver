@@ -73,6 +73,27 @@ int main() {
     req.surface_id = 9999;
     CHECK(tbl.importSurface(&req, 9999, &rec) == -4);
 
+    // 6. computePlaneSizeBytes() & validation edge cases
+    uint64_t planeBytes = 0;
+    nmx_xe_iosurface_import bad{};
+    bad.surface_id = 0; bad.width = 64; bad.height = 64; bad.bytes_per_row = 256;
+    bad.fourcc = NMX_XE_FOURCC_BGRA; bad.modifier = NMX_XE_MOD_LINEAR;
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == -2);           // surface_id == 0
+    bad.surface_id = 1; bad.width = 0;
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == -2);           // zero width
+    bad.width = NMX_XE_MAX_DIM + 1u;
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == -2);           // oversized width
+    bad.width = 64; bad.bytes_per_row = 260;                         // misaligned linear (not 64B)
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == -2);
+    bad.bytes_per_row = 256; bad.modifier = NMX_XE_MOD_X_TILED;      // misaligned X-tiled (not 512B)
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == -2);
+    bad.bytes_per_row = 512; bad.modifier = 99u;                     // invalid modifier
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == -2);
+    bad.modifier = NMX_XE_MOD_LINEAR; bad.bytes_per_row = 512;
+    CHECK(computePlaneSizeBytes(&bad, &planeBytes) == 0 && planeBytes == 512ull * 64ull);
+    CHECK(computePlaneSizeBytes(nullptr, &planeBytes) == -1);
+    CHECK(computePlaneSizeBytes(&bad, nullptr) == -1);
+
     std::printf("PASS: test_iosurface_bridge\n");
     return 0;
 }

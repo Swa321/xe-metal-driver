@@ -38,6 +38,7 @@
 
 #include "nmx_xe_uapi.h"
 #include "nmx_xe_core.h"
+#include "nmx_xe_iosurface.h"
 #include "nmx_xe_tgl_regs.h"
 #include "nmx_xe_uc.h"
 
@@ -346,6 +347,33 @@ static int validateExecSyncsLocked(const HandleEntry *syncobjs,
             }
         }
     }
+    return 0;
+}
+
+static int validateIosurfImportLocked(const BOEntry *bos, int boCount,
+                                      const struct nmx_xe_iosurface_import *req,
+                                      bool checkOwner, const ClientId &caller) {
+    uint64_t planeBytes = 0;
+    if (xe::iosurf::computePlaneSizeBytes(req, &planeBytes) != 0) return EINVAL;
+    if (req->bo_handle != 0) {
+        int bidx = findBOIndexIn(bos, boCount, req->bo_handle);
+        if (bidx < 0) return ENOENT;
+        if (checkOwner && !bos[bidx].owner.sameAs(caller)) return EPERM;
+        if (bos[bidx].size_bytes < planeBytes) return EINVAL;
+    }
+    return 0;
+}
+
+static int validateIosurfDirtyLocked(const HandleEntry *syncobjs,
+                                     const struct nmx_xe_iosurface_dirty *req,
+                                     bool checkOwner, const ClientId &caller) {
+    if (nmx_xe_validate_iosurface_dirty(req) != 0) return EINVAL;
+    if (req->syncobj_handle == 0) {
+        return (req->timeline_value != 0) ? EINVAL : 0;
+    }
+    int sidx = findHandleIndexLocked(syncobjs, req->syncobj_handle);
+    if (sidx < 0) return ENOENT;
+    if (checkOwner && !syncobjs[sidx].owner.sameAs(caller)) return EPERM;
     return 0;
 }
 
@@ -1035,10 +1063,29 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         // All validation & dry-run Gen12 ring encoding passed; HW doorbell awaits Stage 5.
         return (err == 0) ? ENOTSUP : err;
     }
-    case NMX_XE_IOC_IOSURF_IMPORT:
-        return (nmx_xe_validate_iosurface_import((struct nmx_xe_iosurface_import *)data) != 0) ? EINVAL : ENOTSUP;
-    case NMX_XE_IOC_IOSURF_DIRTY:
-        return (nmx_xe_validate_iosurface_dirty((struct nmx_xe_iosurface_dirty *)data) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_IOC_IOSURF_IMPORT: {
+        auto *req = (struct nmx_xe_iosurface_import *)data;
+        uint64_t planeBytes = 0;
+        if (xe::iosurf::computePlaneSizeBytes(req, &planeBytes) != 0) return EINVAL;
+        int err = 0;
+        IOLockLock(gLock);
+        if (!gSlots[s].used || gSlots[s].gone) err = ENXIO;
+        else err = validateIosurfImportLocked(gSlots[s].bos, kMaxBOs, req, true, caller);
+        IOLockUnlock(gLock);
+        // Validated surface/BO metadata; actual WindowServer scanout awaits Stage 5.
+        return (err == 0) ? ENOTSUP : err;
+    }
+    case NMX_XE_IOC_IOSURF_DIRTY: {
+        auto *req = (struct nmx_xe_iosurface_dirty *)data;
+        if (nmx_xe_validate_iosurface_dirty(req) != 0) return EINVAL;
+        int err = 0;
+        IOLockLock(gLock);
+        if (!gSlots[s].used || gSlots[s].gone) err = ENXIO;
+        else err = validateIosurfDirtyLocked(gSlots[s].syncobjs, req, true, caller);
+        IOLockUnlock(gLock);
+        // Validated dirty surface & optional syncobj; actual scanout awaits Stage 5.
+        return (err == 0) ? ENOTSUP : err;
+    }
 
     case NMX_XE_IOC_TELEMETRY: {
         auto *tel = (struct nmx_xe_telemetry *)data;
@@ -2001,10 +2048,27 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
         // All validation & dry-run Gen12 ring encoding passed; HW doorbell awaits Stage 5.
         return (err == 0) ? ENOTSUP : err;
     }
-    case NMX_XE_UC_SEL_IOSURF_IMPORT:
-        return (nmx_xe_validate_iosurface_import((const struct nmx_xe_iosurface_import *)inBuf) != 0) ? EINVAL : ENOTSUP;
-    case NMX_XE_UC_SEL_IOSURF_DIRTY:
-        return (nmx_xe_validate_iosurface_dirty((const struct nmx_xe_iosurface_dirty *)inBuf) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_UC_SEL_IOSURF_IMPORT: {
+        const auto *req = (const struct nmx_xe_iosurface_import *)inBuf;
+        uint64_t planeBytes = 0;
+        if (xe::iosurf::computePlaneSizeBytes(req, &planeBytes) != 0) return EINVAL;
+        int err = 0;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) err = ENXIO;
+        else err = validateIosurfImportLocked(st.bos, kMaxClientBOs, req, false, zeroOwner);
+        IOLockUnlock(fLock);
+        return (err == 0) ? ENOTSUP : err;
+    }
+    case NMX_XE_UC_SEL_IOSURF_DIRTY: {
+        const auto *req = (const struct nmx_xe_iosurface_dirty *)inBuf;
+        if (nmx_xe_validate_iosurface_dirty(req) != 0) return EINVAL;
+        int err = 0;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) err = ENXIO;
+        else err = validateIosurfDirtyLocked(st.syncobjs, req, false, zeroOwner);
+        IOLockUnlock(fLock);
+        return (err == 0) ? ENOTSUP : err;
+    }
     default:
         return ENOTTY;
     }

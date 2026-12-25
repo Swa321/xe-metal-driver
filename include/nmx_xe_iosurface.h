@@ -50,6 +50,25 @@ struct SurfaceEntry {
     bool     needs_flip;
 };
 
+// Computes overflow-safe plane byte size after validating nmx_xe_iosurface_import.
+// Returns 0 on success, -1 null args, -2 invalid request, -5 size out of bounds.
+static inline int computePlaneSizeBytes(const nmx_xe_iosurface_import *req, uint64_t *outSizeBytes) {
+    if (!req || !outSizeBytes) return -1;
+    if (nmx_xe_validate_iosurface_import(req) != 0) return -2;
+    uint64_t planeHeight = (req->plane == 1u &&
+                            (req->fourcc == NMX_XE_FOURCC_420V ||
+                             req->fourcc == NMX_XE_FOURCC_420F ||
+                             req->fourcc == NMX_XE_FOURCC_X420))
+                           ? (((uint64_t)req->height + 1ull) / 2ull)
+                           : (uint64_t)req->height;
+    uint64_t stride = (uint64_t)req->bytes_per_row;
+    if (planeHeight != 0 && stride > NMX_XE_MAX_BO_SIZE / planeHeight) return -5;
+    uint64_t sz = stride * planeHeight;
+    if (sz == 0 || sz > NMX_XE_MAX_BO_SIZE) return -5;
+    *outSizeBytes = sz;
+    return 0;
+}
+
 struct BridgeTable {
     SurfaceEntry entries[kMaxImportedSurfaces];
 
