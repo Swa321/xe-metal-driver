@@ -59,7 +59,13 @@ int main() {
     uint32_t badMmio[5] = { 1u, 0x3Fu, 0x00u, 0x00u, UINT32_MAX };
     CHECK(!decodeTglGT2Fuses(badMmio, &gt));
 
-    // 1b. resolveTglEuCount(): live FUSE_STATUS + fuses vs safe software-only fallback
+    // 1b. Verified GT fuse register offsets & resolveTglEuCount()
+    CHECK(kRegFuseL3Disable == 0x009118u);
+    CHECK(kRegFuseEuDisable == 0x009134u);
+    CHECK(kRegFuseSlice     == 0x009138u);
+    CHECK(kRegFuseDssMask   == 0x00913Cu);
+    CHECK(kRegMediaDisable  == 0x009140u);
+    CHECK(kRegFuseStatus    == 0x042000u);
     uint8_t euCount = 0;
     CHECK(resolveTglEuCount(kFuseStatusReadyMask, tgl80, &euCount) && euCount == 80);
     CHECK(resolveTglEuCount(kFuseStatusReadyMask, tgl96, &euCount) && euCount == 96);

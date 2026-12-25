@@ -28,7 +28,11 @@ static constexpr uint32_t kGdrstMedia         = (1u << 2);
 static constexpr uint32_t kGdrstBlitter       = (1u << 3);
 static constexpr uint32_t kGdrstVecs0         = (1u << 13);  // NOT truncated to 8 bits!
 
-// Media/GT fuse register (verified: WhateverXe kern_xelp_gt_resources.hpp)
+// GT topology fuse registers (verified: WhateverXe kern_alderlake_n.hpp:64)
+static constexpr uint32_t kRegFuseL3Disable   = 0x009118u;
+static constexpr uint32_t kRegFuseEuDisable   = 0x009134u;
+static constexpr uint32_t kRegFuseSlice       = 0x009138u;
+static constexpr uint32_t kRegFuseDssMask     = 0x00913Cu;
 static constexpr uint32_t kRegMediaDisable    = 0x009140u;
 
 // Display v12 power/fuse/transcoder registers (verified: WhateverXe kern_tgl_boot_readout.hpp)

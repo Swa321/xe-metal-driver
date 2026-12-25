@@ -1030,6 +1030,48 @@ public:
 
 OSDefineMetaClassAndStructors(NMIntelXeDRMDevice, IOService)
 
+static bool probeBar0FusesReadOnly(IOPCIDevice *pci, uint8_t *outEuCount) {
+    if (!pci || !outEuCount) return false;
+    *outEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
+
+    // Read-only check: require BIOS/firmware to have already enabled Memory Space.
+    // Never write PCI config space or enable bus mastering here.
+    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
+    if ((cmd & kIOPCICommandMemorySpace) == 0) {
+        NMXE_LOG("BAR0 fuse probe skipped: PCI memory space disabled (cmd=0x%04x)", (unsigned)cmd);
+        return false;
+    }
+
+    IOMemoryMap *bar0Map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!bar0Map) {
+        NMXE_LOG("BAR0 fuse probe skipped: mapDeviceMemoryWithRegister(BAR0) returned null");
+        return false;
+    }
+
+    bool probed = false;
+    IOVirtualAddress va = bar0Map->getVirtualAddress();
+    IOByteCount len = bar0Map->getLength();
+    constexpr IOByteCount kMinFuseProbeLen = (IOByteCount)xe::tgl::kRegFuseStatus + sizeof(uint32_t);
+    if (va != 0 && len >= kMinFuseProbeLen) {
+        auto rd32 = [va](uint32_t off) -> uint32_t {
+            return *(const volatile uint32_t *)(va + (IOVirtualAddress)off);
+        };
+        uint32_t fuseStatus = rd32(xe::tgl::kRegFuseStatus);
+        uint32_t fuses[5] = {
+            rd32(xe::tgl::kRegFuseSlice),
+            rd32(xe::tgl::kRegFuseDssMask),
+            rd32(xe::tgl::kRegFuseEuDisable),
+            rd32(xe::tgl::kRegFuseL3Disable),
+            rd32(xe::tgl::kRegMediaDisable),
+        };
+        probed = xe::tgl::resolveTglEuCount(fuseStatus, fuses, outEuCount);
+    } else {
+        NMXE_LOG("BAR0 fuse probe skipped: invalid map (va=%p len=%llu)", (void *)va, (unsigned long long)len);
+    }
+    bar0Map->release();
+    return probed;
+}
+
 bool NMIntelXeDRMDevice::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
     auto *pci = OSDynamicCast(IOPCIDevice, provider);
@@ -1040,6 +1082,14 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         NMXE_LOG("disabled by -nmxeoff");
         IOService::stop(provider);
         return false;
+    }
+
+    // Opt-in read-only BAR0 fuse probe (default OFF to keep host software-only mode untouched).
+    uint8_t probedEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
+    bool euCountProbed = false;
+    char mmioArg[8];
+    if (PE_parse_boot_argn("-nmxemmio", mmioArg, sizeof(mmioArg))) {
+        euCountProbed = probeBar0FusesReadOnly(pci, &probedEuCount);
     }
 
     auto *staged = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
@@ -1066,8 +1116,8 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         XeSlot &sl = gSlots[s];
         bzero(&sl, sizeof(sl));
         sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes; sl.stagedVm = staged;
-        // Software-only mode (no BAR0 MMIO mapping yet): resolveTglEuCount falls back safely.
-        sl.eu_count_probed = xe::tgl::resolveTglEuCount(0u, nullptr, &sl.eu_count);
+        sl.eu_count = probedEuCount;
+        sl.eu_count_probed = euCountProbed;
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1095,8 +1145,8 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB, eu_count=%u %s)",
              info.vendor_id, info.device_id, uniqueBuf, s, kRenderMinorBase + s,
              (unsigned long long)(gGlobalBudgetBytes / kMiB),
-             (unsigned)gSlots[s].eu_count,
-             gSlots[s].eu_count_probed ? "probed" : "fallback");
+             (unsigned)probedEuCount,
+             euCountProbed ? "probed" : "fallback");
     registerService();
     return true;
 }
