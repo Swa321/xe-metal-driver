@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "nmx_xe_uapi.h"
+#include "nmx_xe_ring.h"
 
 namespace xe::core {
 
@@ -159,5 +160,33 @@ struct TimelineSyncState {
         return value >= targetValue;
     }
 };
+
+// Dry-run validation & Gen12 packet emission for NMX_XE_IOC_EXEC / NMX_XE_UC_SEL_EXEC.
+// Caller supplies a heap/slot-owned RingBuffer (never allocate on small kernel stacks).
+// Returns:
+//   0  valid batches & dry-run Gen12 packets emitted (no MMIO writes/doorbells)
+//  -1  bad arguments
+//  -2  null, misaligned, or out-of-range batch GPU VA
+//  -3  unmapped batch GPU VA in vmTable
+//  -4  ring packet emission failed
+template <uint32_t SizeDwords>
+static inline int validateExecBatchesAndEmit(const VmIntervalTable &vmTable,
+                                             uint32_t vm_id,
+                                             const uint64_t *batchAddrs,
+                                             uint32_t numBatches,
+                                             xe::ring::RingBuffer<SizeDwords> *dryRing) {
+    if (vm_id == 0 || !batchAddrs || numBatches == 0 || numBatches > NMX_XE_MAX_BATCHES || !dryRing) {
+        return -1;
+    }
+    dryRing->reset();
+    for (uint32_t i = 0; i < numBatches; i++) {
+        uint64_t va = batchAddrs[i];
+        if (va == 0 || (va & 3ull) != 0 || va >= NMX_XE_PPGTT_LIMIT) { dryRing->reset(); return -2; }
+        if (!vmTable.lookup(vm_id, va, 4ull, nullptr, nullptr)) { dryRing->reset(); return -3; }
+        // Synthetic 4-byte-aligned fence VA for offline packet encoding verification only.
+        if (dryRing->emitExecPacket(va, 0x1000ull, i + 1u) != 0) { dryRing->reset(); return -4; }
+    }
+    return 0;
+}
 
 }  // namespace xe::core

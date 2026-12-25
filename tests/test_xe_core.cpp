@@ -154,6 +154,47 @@ int main() {
     sw.flags = 0;
     CHECK(nmx_xe_validate_syncobj_wait(&sw) == 0);
 
+    // 5. EXEC batch validation + dry-run Gen12 ring emission
+    vm.clear();
+    CHECK(vm.mapRange(1, 10, 65536, 0, 0x200000ull, 16384) == 0);
+    xe::ring::RingBuffer<256u> dryRing{};
+    uint64_t okBatch[2] = { 0x200000ull, 0x201004ull };
+    CHECK(validateExecBatchesAndEmit(vm, 1, okBatch, 2, &dryRing) == 0);
+    CHECK(dryRing.usedDwords() == 28u);  // 2 * 14-dword exec packets
+
+    // Unmapped batch VA -> -3
+    uint64_t unmappedBatch[1] = { 0x300000ull };
+    CHECK(validateExecBatchesAndEmit(vm, 1, unmappedBatch, 1, &dryRing) == -3);
+    // Misaligned / zero / out-of-PPGTT batch VA -> -2
+    uint64_t misalignedBatch[1] = { 0x200002ull };
+    CHECK(validateExecBatchesAndEmit(vm, 1, misalignedBatch, 1, &dryRing) == -2);
+    uint64_t zeroBatch[1] = { 0ull };
+    CHECK(validateExecBatchesAndEmit(vm, 1, zeroBatch, 1, &dryRing) == -2);
+    uint64_t oobBatch[1] = { NMX_XE_PPGTT_LIMIT };
+    CHECK(validateExecBatchesAndEmit(vm, 1, oobBatch, 1, &dryRing) == -2);
+    // Bad VM / queue / count / null ring -> -1
+    CHECK(validateExecBatchesAndEmit(vm, 0, okBatch, 1, &dryRing) == -1);
+    CHECK(validateExecBatchesAndEmit(vm, 1, okBatch, 0, &dryRing) == -1);
+    CHECK(validateExecBatchesAndEmit(vm, 1, okBatch, NMX_XE_MAX_BATCHES + 1u, &dryRing) == -1);
+    CHECK(validateExecBatchesAndEmit(vm, 1, okBatch, 1, (xe::ring::RingBuffer<256u> *)nullptr) == -1);
+    // Max batch count (16) fits in RingBuffer<256u> (16 * 14 = 224 <= 248 free)
+    uint64_t maxBatches[NMX_XE_MAX_BATCHES];
+    for (uint32_t i = 0; i < NMX_XE_MAX_BATCHES; i++) {
+        maxBatches[i] = 0x200000ull + (uint64_t)i * 64ull;
+    }
+    CHECK(validateExecBatchesAndEmit(vm, 1, maxBatches, NMX_XE_MAX_BATCHES, &dryRing) == 0);
+    CHECK(dryRing.usedDwords() == NMX_XE_MAX_BATCHES * 14u);
+
+    // Invalid queue / sync handles via UAPI validators
+    nmx_xe_exec badQueue{};
+    badQueue.queue_id = 0; badQueue.num_batch_addrs = 1; badQueue.batch_addrs_ptr = 0x1000;
+    CHECK(nmx_xe_validate_exec(&badQueue) == -2);
+    nmx_xe_sync badSync{};
+    badSync.handle = 0; badSync.flags = NMX_XE_SYNC_FLAG_SIGNAL | NMX_XE_SYNC_FLAG_TIMELINE;
+    CHECK(nmx_xe_validate_sync(&badSync) == -2);
+    badSync.handle = 1; badSync.flags = 0x80u;
+    CHECK(nmx_xe_validate_sync(&badSync) == -3);
+
     std::printf("PASS: test_xe_core\n");
     return 0;
 }

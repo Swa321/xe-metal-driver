@@ -207,6 +207,7 @@ struct XeSlot {
     xe::core::TimelineSyncState syncStates[kMaxHandles];
     xe::core::VmIntervalTable vmTable;
     xe::core::VmIntervalTable *stagedVm;
+    xe::ring::RingBuffer<256u> dryRunRing;
 };
 
 static XeSlot gSlots[kMaxDevices];
@@ -324,6 +325,27 @@ static bool vmReferencedByQueueLocked(const HandleEntry *queues, uint32_t vm_id)
         if (queues[i].used && queues[i].vm_id == vm_id) return true;
     }
     return false;
+}
+
+static int validateExecSyncsLocked(const HandleEntry *syncobjs,
+                                     const xe::core::TimelineSyncState *syncStates,
+                                     const struct nmx_xe_sync *syncs,
+                                     uint32_t numSyncs,
+                                     bool checkOwner,
+                                     const ClientId &caller) {
+    for (uint32_t i = 0; i < numSyncs; i++) {
+        const struct nmx_xe_sync &sy = syncs[i];
+        if (nmx_xe_validate_sync(&sy) != 0) return EINVAL;
+        int sidx = findHandleIndexLocked(syncobjs, sy.handle);
+        if (sidx < 0) return ENOENT;
+        if (checkOwner && !syncobjs[sidx].owner.sameAs(caller)) return EPERM;
+        if ((sy.flags & NMX_XE_SYNC_FLAG_SIGNAL) && (sy.flags & NMX_XE_SYNC_FLAG_TIMELINE)) {
+            if (sy.timeline_value == 0 || sy.timeline_value <= syncStates[sidx].value) {
+                return EINVAL;
+            }
+        }
+    }
+    return 0;
 }
 
 static bool hasLiveReservationLocked(const XeSlot &sl) {
@@ -962,8 +984,57 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         return err;
     }
 
-    case NMX_XE_IOC_EXEC:
-        return (nmx_xe_validate_exec((struct nmx_xe_exec *)data) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_IOC_EXEC: {
+        auto *req = (struct nmx_xe_exec *)data;
+        if (nmx_xe_validate_exec(req) != 0) return EINVAL;
+
+        // Pre-check queue liveness & ownership before copying user arrays.
+        IOLockLock(gLock);
+        if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
+        int qIdx = findHandleIndexLocked(gSlots[s].queues, req->queue_id);
+        if (qIdx < 0) { IOLockUnlock(gLock); return ENOENT; }
+        if (!gSlots[s].queues[qIdx].owner.sameAs(caller)) { IOLockUnlock(gLock); return EPERM; }
+        IOLockUnlock(gLock);
+
+        // Perform bounded copyin strictly outside gLock (zero stack VLAs; syncs heap-allocated).
+        uint64_t batchAddrs[NMX_XE_MAX_BATCHES];
+        const size_t batchBytes = (size_t)req->num_batch_addrs * sizeof(uint64_t);
+        int err = copyin((user_addr_t)req->batch_addrs_ptr, batchAddrs, batchBytes);
+        if (err != 0) return err;
+
+        struct nmx_xe_sync *syncs = nullptr;
+        size_t syncBytes = 0;
+        if (req->num_syncs > 0) {
+            syncBytes = (size_t)req->num_syncs * sizeof(struct nmx_xe_sync);
+            syncs = (struct nmx_xe_sync *)IOMalloc(syncBytes);
+            if (!syncs) return ENOMEM;
+            err = copyin((user_addr_t)req->syncs_ptr, syncs, syncBytes);
+            if (err != 0) { IOFree(syncs, syncBytes); return err; }
+        }
+
+        IOLockLock(gLock);
+        if (!gSlots[s].used || gSlots[s].gone) err = ENXIO;
+        else {
+            qIdx = findHandleIndexLocked(gSlots[s].queues, req->queue_id);
+            if (qIdx < 0) err = ENOENT;
+            else if (!gSlots[s].queues[qIdx].owner.sameAs(caller)) err = EPERM;
+            else {
+                uint32_t vmId = gSlots[s].queues[qIdx].vm_id;
+                int vrc = xe::core::validateExecBatchesAndEmit(
+                    gSlots[s].vmTable, vmId, batchAddrs, req->num_batch_addrs, &gSlots[s].dryRunRing);
+                if (vrc == -3) err = ENOENT;
+                else if (vrc != 0) err = EINVAL;
+                else if (syncs) {
+                    err = validateExecSyncsLocked(gSlots[s].syncobjs, gSlots[s].syncStates,
+                                                  syncs, req->num_syncs, true, caller);
+                }
+            }
+        }
+        IOLockUnlock(gLock);
+        if (syncs) IOFree(syncs, syncBytes);
+        // All validation & dry-run Gen12 ring encoding passed; HW doorbell awaits Stage 5.
+        return (err == 0) ? ENOTSUP : err;
+    }
     case NMX_XE_IOC_IOSURF_IMPORT:
         return (nmx_xe_validate_iosurface_import((struct nmx_xe_iosurface_import *)data) != 0) ? EINVAL : ENOTSUP;
     case NMX_XE_IOC_IOSURF_DIRTY:
@@ -1190,6 +1261,7 @@ struct ClientState {
     xe::core::TimelineSyncState syncStates[kMaxHandles];
     xe::core::VmIntervalTable vmTable;
     xe::core::VmIntervalTable *stagedVm;
+    xe::ring::RingBuffer<256u> dryRunRing;
 };
 
 class NMIntelXeUserClient : public IOUserClient {
@@ -1857,8 +1929,71 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
         return 0;
     }
 
-    case NMX_XE_UC_SEL_EXEC:
-        return (nmx_xe_validate_exec((const struct nmx_xe_exec *)inBuf) != 0) ? EINVAL : ENOTSUP;
+    case NMX_XE_UC_SEL_EXEC: {
+        const auto *req = (const struct nmx_xe_exec *)inBuf;
+        if (nmx_xe_validate_exec(req) != 0) return EINVAL;
+
+        // Pre-check closed state & queue handle before copying user memory.
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
+        if (findHandleIndexLocked(st.queues, req->queue_id) < 0) { IOLockUnlock(fLock); return ENOENT; }
+        IOLockUnlock(fLock);
+
+        // Read user arrays strictly outside fLock via IOMemoryDescriptor (zero stack VLAs).
+        uint64_t batchAddrs[NMX_XE_MAX_BATCHES];
+        const size_t batchBytes = (size_t)req->num_batch_addrs * sizeof(uint64_t);
+        {
+            IOMemoryDescriptor *bmd = IOMemoryDescriptor::withAddressRange(
+                (mach_vm_address_t)req->batch_addrs_ptr, (mach_vm_size_t)batchBytes, kIODirectionOut, fTask);
+            if (!bmd) return EINVAL;
+            IOReturn pr = bmd->prepare(kIODirectionOut);
+            if (pr != kIOReturnSuccess) { bmd->release(); return EFAULT; }
+            IOByteCount got = bmd->readBytes(0, batchAddrs, batchBytes);
+            bmd->complete(kIODirectionOut);
+            bmd->release();
+            if (got != batchBytes) return EFAULT;
+        }
+
+        struct nmx_xe_sync *syncs = nullptr;
+        size_t syncBytes = 0;
+        if (req->num_syncs > 0) {
+            syncBytes = (size_t)req->num_syncs * sizeof(struct nmx_xe_sync);
+            syncs = (struct nmx_xe_sync *)IOMalloc(syncBytes);
+            if (!syncs) return ENOMEM;
+            IOMemoryDescriptor *smd = IOMemoryDescriptor::withAddressRange(
+                (mach_vm_address_t)req->syncs_ptr, (mach_vm_size_t)syncBytes, kIODirectionOut, fTask);
+            if (!smd) { IOFree(syncs, syncBytes); return EINVAL; }
+            IOReturn pr = smd->prepare(kIODirectionOut);
+            if (pr != kIOReturnSuccess) { smd->release(); IOFree(syncs, syncBytes); return EFAULT; }
+            IOByteCount got = smd->readBytes(0, syncs, syncBytes);
+            smd->complete(kIODirectionOut);
+            smd->release();
+            if (got != syncBytes) { IOFree(syncs, syncBytes); return EFAULT; }
+        }
+
+        int err = 0;
+        IOLockLock(fLock);
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) err = ENXIO;
+        else {
+            int qIdx = findHandleIndexLocked(st.queues, req->queue_id);
+            if (qIdx < 0) err = ENOENT;
+            else {
+                uint32_t vmId = st.queues[qIdx].vm_id;
+                int vrc = xe::core::validateExecBatchesAndEmit(
+                    st.vmTable, vmId, batchAddrs, req->num_batch_addrs, &st.dryRunRing);
+                if (vrc == -3) err = ENOENT;
+                else if (vrc != 0) err = EINVAL;
+                else if (syncs) {
+                    err = validateExecSyncsLocked(st.syncobjs, st.syncStates,
+                                                  syncs, req->num_syncs, false, zeroOwner);
+                }
+            }
+        }
+        IOLockUnlock(fLock);
+        if (syncs) IOFree(syncs, syncBytes);
+        // All validation & dry-run Gen12 ring encoding passed; HW doorbell awaits Stage 5.
+        return (err == 0) ? ENOTSUP : err;
+    }
     case NMX_XE_UC_SEL_IOSURF_IMPORT:
         return (nmx_xe_validate_iosurface_import((const struct nmx_xe_iosurface_import *)inBuf) != 0) ? EINVAL : ENOTSUP;
     case NMX_XE_UC_SEL_IOSURF_DIRTY:
