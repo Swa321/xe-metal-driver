@@ -13,6 +13,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
 #include <IOKit/IOMapTypes.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
@@ -41,6 +42,7 @@
 #include "nmx_xe_iosurface.h"
 #include "nmx_xe_tgl_regs.h"
 #include "nmx_xe_elsp.h"
+#include "nmx_xe_submit.h"
 #include "nmx_xe_uc.h"
 
 #define NMXE_LOG(fmt, ...) IOLog("NMIntelXeDRM: " fmt "\n", ##__VA_ARGS__)
@@ -183,6 +185,186 @@ struct HandleEntry {
     uint64_t gen;
 };
 
+struct DmaBlock {
+    IOBufferMemoryDescriptor *buf;
+    IODMACommand *cmd;
+    uint64_t physAddr;
+    uint8_t *va;
+    size_t bytes;
+};
+
+struct SubmitHwState {
+    IOLock *submitLock;
+    IOMemoryMap *bar0Map;
+    DmaBlock ppgttBlock;  // 4 x 4 KiB (16 KiB, 39-bit mask)
+    DmaBlock lrcBlock;    // 2 x 4 KiB (8 KiB, 32-bit GGTT LRCA mask)
+    DmaBlock ringBlock;   // 2 x 4 KiB (8 KiB: page 0 ring, page 1 fence page)
+    xe::submit::SubmitContext ctx;
+    xe::ring::RingBuffer<1024u> ring;
+    uint32_t nextSeqno;
+};
+
+static void freeDmaPageBlock(DmaBlock *b) {
+    if (!b) return;
+    if (b->cmd) {
+        b->cmd->clearMemoryDescriptor();
+        b->cmd->release();
+        b->cmd = nullptr;
+    }
+    if (b->buf) {
+        b->buf->complete(kIODirectionInOut);
+        b->buf->release();
+        b->buf = nullptr;
+    }
+    b->physAddr = 0;
+    b->va = nullptr;
+    b->bytes = 0;
+}
+
+static bool allocDmaPageBlock(size_t bytes, uint8_t addrBits, uint64_t physMask, DmaBlock *out) {
+    if (!out || bytes == 0 || (bytes & 0xFFFull) != 0) return false;
+    *out = {};
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        (mach_vm_size_t)bytes, physMask);
+    if (!buf) return false;
+    if (buf->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+        buf->release();
+        return false;
+    }
+    IODMACommand *cmd = IODMACommand::withSpecification(
+        kIODMACommandOutputHost64, addrBits, 0, IODMACommand::kMapped,
+        (UInt64)bytes, 4096u);
+    if (!cmd) {
+        buf->complete(kIODirectionInOut);
+        buf->release();
+        return false;
+    }
+    if (cmd->setMemoryDescriptor(buf) != kIOReturnSuccess) {
+        cmd->release();
+        buf->complete(kIODirectionInOut);
+        buf->release();
+        return false;
+    }
+    UInt64 offset = 0;
+    IODMACommand::Segment64 seg{};
+    UInt32 numSegs = 1;
+    IOReturn gr = cmd->gen64IOVMSegments(&offset, &seg, &numSegs);
+    if (gr != kIOReturnSuccess || numSegs != 1 || seg.fLength < bytes || (seg.fIOVMAddr & 0xFFFull) != 0) {
+        cmd->clearMemoryDescriptor();
+        cmd->release();
+        buf->complete(kIODirectionInOut);
+        buf->release();
+        return false;
+    }
+    uint8_t *va = (uint8_t *)buf->getBytesNoCopy();
+    if (!va) {
+        cmd->clearMemoryDescriptor();
+        cmd->release();
+        buf->complete(kIODirectionInOut);
+        buf->release();
+        return false;
+    }
+    bzero(va, bytes);
+    out->buf = buf;
+    out->cmd = cmd;
+    out->physAddr = (uint64_t)seg.fIOVMAddr;
+    out->va = va;
+    out->bytes = bytes;
+    return true;
+}
+
+static void destroySubmitHwState(SubmitHwState *hw) {
+    if (!hw) return;
+    if (hw->bar0Map) {
+        hw->bar0Map->release();
+        hw->bar0Map = nullptr;
+    }
+    freeDmaPageBlock(&hw->ringBlock);
+    freeDmaPageBlock(&hw->lrcBlock);
+    freeDmaPageBlock(&hw->ppgttBlock);
+    if (hw->submitLock) {
+        IOLockFree(hw->submitLock);
+        hw->submitLock = nullptr;
+    }
+    IOFree(hw, sizeof(*hw));
+}
+
+static SubmitHwState *createSubmitHwState(IOPCIDevice *pci) {
+    if (!pci) return nullptr;
+    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
+    if ((cmd & kIOPCICommandMemorySpace) == 0) {
+        NMXE_LOG("submit init skipped: PCI memory space disabled (cmd=0x%04x)", (unsigned)cmd);
+        return nullptr;
+    }
+    auto *hw = (SubmitHwState *)IOMallocZero(sizeof(SubmitHwState));
+    if (!hw) return nullptr;
+    hw->submitLock = IOLockAlloc();
+    if (!hw->submitLock) {
+        destroySubmitHwState(hw);
+        return nullptr;
+    }
+    hw->bar0Map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    if (!hw->bar0Map || hw->bar0Map->getVirtualAddress() == 0 ||
+        hw->bar0Map->getLength() < (IOByteCount)xe::tgl::kRegFuseStatus + sizeof(uint32_t)) {
+        NMXE_LOG("submit init skipped: invalid BAR0 mapping");
+        destroySubmitHwState(hw);
+        return nullptr;
+    }
+    if (!allocDmaPageBlock(4u * 4096u, 39u, xe::tgl::kPteAddrMask, &hw->ppgttBlock) ||
+        !allocDmaPageBlock(2u * 4096u, 32u, xe::elsp::kLrcDescAddrMask, &hw->lrcBlock) ||
+        !allocDmaPageBlock(2u * 4096u, 32u, xe::elsp::kLrcDescAddrMask, &hw->ringBlock)) {
+        NMXE_LOG("submit init skipped: DMA page block allocation failed");
+        destroySubmitHwState(hw);
+        return nullptr;
+    }
+    hw->ring.reset();
+    if (!xe::lrc::buildRcs0LrcImage(hw->lrcBlock.va, hw->lrcBlock.bytes,
+                                    hw->ringBlock.physAddr, 4096ull, 0u, 0u,
+                                    hw->ppgttBlock.physAddr)) {
+        NMXE_LOG("submit init skipped: buildRcs0LrcImage failed");
+        destroySubmitHwState(hw);
+        return nullptr;
+    }
+    hw->ctx.lrcaGgtt4K = hw->lrcBlock.physAddr;
+    hw->ctx.ctxId11 = 1u;
+    hw->ctx.swCounter6 = 0u;
+    hw->ctx.csbReadPtr = xe::tgl::kCsbResetIndex;
+    hw->nextSeqno = 1u;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return hw;
+}
+
+struct XnuBar0IO {
+    IOVirtualAddress va;
+    IOByteCount len;
+    uint8_t *ringDmaVa;
+    const uint32_t *ringSrc;
+    uint32_t ringDwords;
+
+    uint32_t read32(uint32_t off) const {
+        if (!va || (IOByteCount)off + sizeof(uint32_t) > len) return UINT32_MAX;
+        return *(const volatile uint32_t *)(va + (IOVirtualAddress)off);
+    }
+    void write32(uint32_t off, uint32_t val) const {
+        if (!va || (IOByteCount)off + sizeof(uint32_t) > len) return;
+        if (off == xe::elsp::kRegRcs0ExeclistCtrl && (val & xe::elsp::kElCtrlLoadBit)) {
+            // Sync ring buffer dwords to wired DMA page & barrier before kicking ELSP.
+            if (ringDmaVa && ringSrc && ringDwords > 0) {
+                memcpy(ringDmaVa, ringSrc, (size_t)ringDwords * sizeof(uint32_t));
+            }
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+        *(volatile uint32_t *)(va + (IOVirtualAddress)off) = val;
+    }
+    uint64_t nowNs() const {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns;
+    }
+    void delay10us() const { IODelay(10); }
+};
+
 struct XeSlot {
     bool used;
     bool gone;
@@ -204,6 +386,9 @@ struct XeSlot {
     uint32_t engine_mask;
     xe::elsp::GucBootState guc_state;
     bool huc_authenticated;
+    bool submitEnabled;
+    uint32_t inFlightSubmits;
+    SubmitHwState *submitHw;
     BOEntry bos[kMaxBOs];
     BOMapEntry maps[kMaxMaps];
     HandleEntry vms[kMaxHandles];
@@ -381,7 +566,9 @@ static int validateIosurfDirtyLocked(const HandleEntry *syncobjs,
 }
 
 static bool hasLiveReservationLocked(const XeSlot &sl) {
-    if (sl.sync_waiters > 0 || sl.uc_refs > 0) return true;
+    if (sl.sync_waiters > 0 || sl.uc_refs > 0 || sl.inFlightSubmits > 0 || sl.submitHw != nullptr) {
+        return true;
+    }
     for (int i = 0; i < kMaxBOs; i++) if (sl.bos[i].used) return true;
     for (int i = 0; i < kMaxMaps; i++) if (sl.maps[i].used) return true;
     return false;
@@ -516,6 +703,62 @@ static void drainSlotLockedAndUnlock(int s, bool finalizeSlot) {
     }
     IOLockUnlock(gLock);
     if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+}
+
+static int executeDryOrHwSubmit(int s, uint64_t batchGpuVa) {
+    if (s < 0 || s >= kMaxDevices || !gLock) return ENOTSUP;
+    IOLockLock(gLock);
+    if (!gSlots[s].used || gSlots[s].gone || !gSlots[s].submitEnabled || !gSlots[s].submitHw) {
+        IOLockUnlock(gLock);
+        return ENOTSUP;
+    }
+    gSlots[s].inFlightSubmits++;
+    SubmitHwState *hw = gSlots[s].submitHw;
+    IOLockUnlock(gLock);
+
+    IOLockLock(hw->submitLock);
+    uint32_t seqno = hw->nextSeqno++;
+    if (seqno == 0) seqno = hw->nextSeqno++;
+    uint64_t fencePhys = hw->ringBlock.physAddr + 4096ull;
+    XnuBar0IO io{
+        hw->bar0Map->getVirtualAddress(),
+        hw->bar0Map->getLength(),
+        hw->ringBlock.va,
+        hw->ring.dwords,
+        1024u
+    };
+    xe::submit::SubmitStatus st = xe::submit::submitAndWait(
+        io, &hw->ctx, &hw->ring, hw->lrcBlock.va, hw->lrcBlock.bytes,
+        batchGpuVa, fencePhys, seqno, nullptr);
+    IOLockUnlock(hw->submitLock);
+
+    SubmitHwState *deferredHw = nullptr;
+    xe::core::VmIntervalTable *stagedToFree = nullptr;
+    IOLockLock(gLock);
+    if (gSlots[s].inFlightSubmits > 0) gSlots[s].inFlightSubmits--;
+    if (gSlots[s].inFlightSubmits == 0 && !gSlots[s].submitEnabled) {
+        IOLockWakeup(gLock, &gSlots[s].inFlightSubmits, false);
+    }
+    if (gSlots[s].gone && gSlots[s].inFlightSubmits == 0 && gSlots[s].submitHw != nullptr) {
+        deferredHw = gSlots[s].submitHw;
+        gSlots[s].submitHw = nullptr;
+        if (gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
+            stagedToFree = gSlots[s].stagedVm;
+            gSlots[s].stagedVm = nullptr;
+            gSlots[s].used = false;
+        }
+    }
+    IOLockUnlock(gLock);
+    if (deferredHw) destroySubmitHwState(deferredHw);
+    if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+
+    switch (st) {
+        case xe::submit::SubmitStatus::Ok:         return 0;
+        case xe::submit::SubmitStatus::CsbTimeout: return ETIMEDOUT;
+        case xe::submit::SubmitStatus::CsbMismatch:return EIO;
+        case xe::submit::SubmitStatus::RingFull:   return ENOSPC;
+        default:                                   return EINVAL;
+    }
 }
 
 static uint32_t countOpenMinorsLocked(int s) {
@@ -1063,8 +1306,9 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         }
         IOLockUnlock(gLock);
         if (syncs) IOFree(syncs, syncBytes);
-        // All validation & dry-run Gen12 ring encoding passed; HW doorbell awaits Stage 5.
-        return (err == 0) ? ENOTSUP : err;
+        if (err != 0) return err;
+        // Opt-in -nmxesubmit dispatches batch[0] through wired DMA + ELSP; default returns ENOTSUP.
+        return executeDryOrHwSubmit(s, batchAddrs[0]);
     }
     case NMX_XE_IOC_IOSURF_IMPORT: {
         auto *req = (struct nmx_xe_iosurface_import *)data;
@@ -1250,8 +1494,17 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         (void)probeBar0FusesReadOnly(pci, &probe);
     }
 
+    // Opt-in -nmxesubmit (default OFF; requires -nmxemmio + GuC Ready).
+    SubmitHwState *submitHw = nullptr;
+    char submitArg[8];
+    if (PE_parse_boot_argn("-nmxemmio", mmioArg, sizeof(mmioArg)) &&
+        PE_parse_boot_argn("-nmxesubmit", submitArg, sizeof(submitArg)) &&
+        probe.guc_state == xe::elsp::GucBootState::Ready) {
+        submitHw = createSubmitHwState(pci);
+    }
+
     auto *staged = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
-    if (!staged) { IOService::stop(provider); return false; }
+    if (!staged) { destroySubmitHwState(submitHw); IOService::stop(provider); return false; }
 
     nm_drm_pciinfo info = {};
     info.bus = pci->getBusNumber();
@@ -1266,7 +1519,7 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     char uniqueBuf[32];
     IOLockLock(gLock);
     if (__atomic_load_n(&gUnloading, __ATOMIC_SEQ_CST) != 0) {
-        IOLockUnlock(gLock); IOFree(staged, sizeof(*staged)); IOService::stop(provider); return false;
+        IOLockUnlock(gLock); destroySubmitHwState(submitHw); IOFree(staged, sizeof(*staged)); IOService::stop(provider); return false;
     }
     int s = -1;
     for (int i = 0; i < kMaxDevices; i++) if (!gSlots[i].used) { s = i; break; }
@@ -1279,6 +1532,9 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         sl.engine_mask = probe.engine_mask;
         sl.guc_state = probe.guc_state;
         sl.huc_authenticated = probe.huc_authenticated;
+        sl.submitEnabled = (submitHw != nullptr);
+        sl.inFlightSubmits = 0;
+        sl.submitHw = submitHw;
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1286,7 +1542,12 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         gActiveServices++;
     }
     IOLockUnlock(gLock);
-    if (s < 0) { IOFree(staged, sizeof(*staged)); IOService::stop(provider); return false; }
+    if (s < 0) {
+        destroySubmitHwState(submitHw);
+        IOFree(staged, sizeof(*staged));
+        IOService::stop(provider);
+        return false;
+    }
 
     fSlot = s;
     void *card = devfs_make_node(makedev((__uint32_t)gMajor, (__uint32_t)s), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0660, "dri/card%d", s);
@@ -1295,9 +1556,12 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         if (card) devfs_remove(card);
         if (render) devfs_remove(render);
         IOLockLock(gLock);
+        gSlots[s].submitEnabled = false;
+        gSlots[s].submitHw = nullptr;
         gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
         if (gActiveServices > 0) gActiveServices--;
         IOLockUnlock(gLock);
+        destroySubmitHwState(submitHw);
         IOFree(staged, sizeof(*staged)); fSlot = -1; IOService::stop(provider); return false;
     }
     IOLockLock(gLock);
@@ -1318,14 +1582,37 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
 void NMIntelXeDRMDevice::stop(IOService *provider) {
     if (fSlot >= 0 && gLock) {
         void *card = nullptr, *render = nullptr;
+        SubmitHwState *hwToFree = nullptr;
+        uint64_t deadline = 0;
+        nanoseconds_to_deadline(kCloseDrainTimeoutNs, &deadline);
+
         IOLockLock(gLock);
         XeSlot &sl = gSlots[fSlot];
         card = sl.cardNode; render = sl.renderNode;
         sl.cardNode = sl.renderNode = nullptr;
         sl.gone = true;
+        sl.submitEnabled = false;
+        bool timedOut = false;
+        while (sl.inFlightSubmits > 0) {
+            int wr = IOLockSleepDeadline(gLock, &sl.inFlightSubmits, deadline, THREAD_UNINT);
+            if (wr == THREAD_TIMED_OUT && sl.inFlightSubmits > 0) {
+                timedOut = true;
+                break;
+            }
+        }
+        if (!timedOut) {
+            hwToFree = sl.submitHw;
+            sl.submitHw = nullptr;
+        }
         wakeAllSyncobjsLocked(gLock, sl.syncobjs);
         if (sl.open_refs == 0) drainSlotLockedAndUnlock(fSlot, true);
         else IOLockUnlock(gLock);
+
+        if (timedOut) {
+            NMXE_LOG("WARNING: stop() timed out after 10s waiting for inFlightSubmits; retaining SubmitHwState to avoid UAF");
+        } else {
+            destroySubmitHwState(hwToFree);
+        }
         if (card) devfs_remove(card);
         if (render) devfs_remove(render);
         IOLockLock(gLock);
@@ -2086,8 +2373,9 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
         }
         IOLockUnlock(fLock);
         if (syncs) IOFree(syncs, syncBytes);
-        // All validation & dry-run Gen12 ring encoding passed; HW doorbell awaits Stage 5.
-        return (err == 0) ? ENOTSUP : err;
+        if (err != 0) return err;
+        // Opt-in -nmxesubmit dispatches batch[0] through wired DMA + ELSP; default returns ENOTSUP.
+        return executeDryOrHwSubmit(fSlot, batchAddrs[0]);
     }
     case NMX_XE_UC_SEL_IOSURF_IMPORT: {
         const auto *req = (const struct nmx_xe_iosurface_import *)inBuf;
