@@ -75,6 +75,15 @@ int main() {
     CHECK(!resolveTglEuCount(kFuseStatusReadyMask, noVecs, &euCount) && euCount == kDefaultTglGt2EuCount);
     CHECK(!resolveTglEuCount(kFuseStatusReadyMask, badMmio, &euCount) && euCount == kDefaultTglGt2EuCount);
 
+    // 1c. resolveTglEngineMask(): live MEDIA_DISABLE decode vs fallback mask
+    uint32_t emask = 0;
+    CHECK(resolveTglEngineMask(kFuseStatusReadyMask, ~0x00010001u, &emask) &&
+          emask == kDefaultTglEngineMask);
+    CHECK(resolveTglEngineMask(kFuseStatusReadyMask, ~0x00000001u, &emask) &&
+          emask == (kEngineMaskRender | kEngineMaskCopy));  // no VECS0 => video bits cleared
+    CHECK(!resolveTglEngineMask(0u, ~0x00000001u, &emask) && emask == kDefaultTglEngineMask);
+    CHECK(!resolveTglEngineMask(kFuseStatusReadyMask, UINT32_MAX, &emask) && emask == kDefaultTglEngineMask);
+
     // 2. 48-bit PPGTT 4 KiB PTE / PDE helpers
     uint64_t pte = 0, phys = 0; bool wr = false;
     CHECK(encodePpgttPte(0x12345000ull, true, &pte));

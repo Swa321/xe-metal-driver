@@ -116,6 +116,27 @@ static inline bool decodeTglGT2Fuses(const uint32_t fuses[5], GtTopology *out) {
 }
 
 static constexpr uint32_t kDefaultTglGt2EuCount = 96u;
+static constexpr uint32_t kEngineMaskRender       = (1u << 0);  // NMX_XE_ENGINE_RENDER
+static constexpr uint32_t kEngineMaskCopy         = (1u << 1);  // NMX_XE_ENGINE_COPY
+static constexpr uint32_t kEngineMaskVdecode      = (1u << 2);  // NMX_XE_ENGINE_VDECODE
+static constexpr uint32_t kEngineMaskVideoEnhance = (1u << 3);  // NMX_XE_ENGINE_VIDEO_ENHANCE
+static constexpr uint32_t kDefaultTglEngineMask   =
+    kEngineMaskRender | kEngineMaskCopy | kEngineMaskVdecode | kEngineMaskVideoEnhance;
+
+// Derives device engine_mask from Display v12 FUSE_STATUS (0x42000) + MEDIA_DISABLE (0x9140)
+// via decodePrimaryVideoEngine(). Falls back to kDefaultTglEngineMask when unready/invalid.
+static inline bool resolveTglEngineMask(uint32_t fuseStatus, uint32_t mediaDisable, uint32_t *outEngineMask) {
+    if (!outEngineMask) return false;
+    *outEngineMask = kDefaultTglEngineMask;
+    if (fuseStatus == UINT32_MAX || mediaDisable == UINT32_MAX) return false;
+    if ((fuseStatus & kFuseStatusReadyMask) != kFuseStatusReadyMask) return false;
+    uint32_t mask = kEngineMaskRender | kEngineMaskCopy;
+    if (decodePrimaryVideoEngine(mediaDisable) != VideoEngine::Unavailable) {
+        mask |= kEngineMaskVdecode | kEngineMaskVideoEnhance;
+    }
+    *outEngineMask = mask;
+    return true;
+}
 
 // Resolves EU count from Display v12 FUSE_STATUS (0x42000) + GT fuse array (fuses[0..4]).
 // Returns true when live fuses were ready and decoded; false when falling back safely

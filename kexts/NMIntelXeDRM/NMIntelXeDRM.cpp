@@ -199,6 +199,7 @@ struct XeSlot {
     uint32_t sync_waiters;
     uint8_t eu_count;
     bool eu_count_probed;
+    uint32_t engine_mask;
     BOEntry bos[kMaxBOs];
     BOMapEntry maps[kMaxMaps];
     HandleEntry vms[kMaxHandles];
@@ -383,7 +384,8 @@ static void wakeAllSyncobjsLocked(IOLock *lock, HandleEntry *syncobjs) {
     }
 }
 
-static void fillDeviceInfo(const nm_drm_pciinfo &pci, uint8_t euCount, struct nmx_xe_device_info *info) {
+static void fillDeviceInfo(const nm_drm_pciinfo &pci, uint8_t euCount, uint32_t engineMask,
+                           struct nmx_xe_device_info *info) {
     bzero(info, sizeof(*info));
     info->abi_major = NMX_XE_ABI_MAJOR;
     info->abi_minor = NMX_XE_ABI_MINOR;
@@ -399,10 +401,7 @@ static void fillDeviceInfo(const nm_drm_pciinfo &pci, uint8_t euCount, struct nm
     info->total_stolen_bytes = 60ull * 1024ull * 1024ull;
     info->usable_sysmem_bytes = gGlobalBudgetBytes;
     info->ppgtt_size_bytes = NMX_XE_PPGTT_LIMIT;
-    info->engine_mask = (1u << NMX_XE_ENGINE_RENDER) |
-                        (1u << NMX_XE_ENGINE_COPY) |
-                        (1u << NMX_XE_ENGINE_VDECODE) |
-                        (1u << NMX_XE_ENGINE_VIDEO_ENHANCE);
+    info->engine_mask = engineMask;
     info->max_display_heads = 3;
     info->min_freq_mhz = 100;
     info->max_freq_mhz = 1300;
@@ -537,6 +536,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
     bool live = gSlots[s].used && !gSlots[s].gone;
     nm_drm_pciinfo pci = gSlots[s].pci;
     uint8_t euCount = gSlots[s].eu_count;
+    uint32_t engineMask = gSlots[s].engine_mask;
     char unique[32];
     memcpy(unique, gSlots[s].unique, sizeof(unique));
     IOLockUnlock(gLock);
@@ -567,7 +567,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         return 0;
 
     case NMX_XE_IOC_DEVICE_INFO: {
-        fillDeviceInfo(pci, euCount, (struct nmx_xe_device_info *)data);
+        fillDeviceInfo(pci, euCount, engineMask, (struct nmx_xe_device_info *)data);
         return 0;
     }
 
@@ -1101,9 +1101,10 @@ public:
 
 OSDefineMetaClassAndStructors(NMIntelXeDRMDevice, IOService)
 
-static bool probeBar0FusesReadOnly(IOPCIDevice *pci, uint8_t *outEuCount) {
-    if (!pci || !outEuCount) return false;
+static bool probeBar0FusesReadOnly(IOPCIDevice *pci, uint8_t *outEuCount, uint32_t *outEngineMask) {
+    if (!pci || !outEuCount || !outEngineMask) return false;
     *outEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
+    *outEngineMask = xe::tgl::kDefaultTglEngineMask;
 
     // Read-only check: require BIOS/firmware to have already enabled Memory Space.
     // Never write PCI config space or enable bus mastering here.
@@ -1136,6 +1137,7 @@ static bool probeBar0FusesReadOnly(IOPCIDevice *pci, uint8_t *outEuCount) {
             rd32(xe::tgl::kRegMediaDisable),
         };
         probed = xe::tgl::resolveTglEuCount(fuseStatus, fuses, outEuCount);
+        (void)xe::tgl::resolveTglEngineMask(fuseStatus, fuses[4], outEngineMask);
     } else {
         NMXE_LOG("BAR0 fuse probe skipped: invalid map (va=%p len=%llu)", (void *)va, (unsigned long long)len);
     }
@@ -1157,10 +1159,11 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
 
     // Opt-in read-only BAR0 fuse probe (default OFF to keep host software-only mode untouched).
     uint8_t probedEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
+    uint32_t probedEngineMask = xe::tgl::kDefaultTglEngineMask;
     bool euCountProbed = false;
     char mmioArg[8];
     if (PE_parse_boot_argn("-nmxemmio", mmioArg, sizeof(mmioArg))) {
-        euCountProbed = probeBar0FusesReadOnly(pci, &probedEuCount);
+        euCountProbed = probeBar0FusesReadOnly(pci, &probedEuCount, &probedEngineMask);
     }
 
     auto *staged = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
@@ -1189,6 +1192,7 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes; sl.stagedVm = staged;
         sl.eu_count = probedEuCount;
         sl.eu_count_probed = euCountProbed;
+        sl.engine_mask = probedEngineMask;
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1213,11 +1217,12 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     IOLockLock(gLock);
     gSlots[s].cardNode = card; gSlots[s].renderNode = render;
     IOLockUnlock(gLock);
-    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB, eu_count=%u %s)",
+    NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB, eu_count=%u %s, engine_mask=0x%x)",
              info.vendor_id, info.device_id, uniqueBuf, s, kRenderMinorBase + s,
              (unsigned long long)(gGlobalBudgetBytes / kMiB),
              (unsigned)probedEuCount,
-             euCountProbed ? "probed" : "fallback");
+             euCountProbed ? "probed" : "fallback",
+             (unsigned)probedEngineMask);
     registerService();
     return true;
 }
@@ -1272,6 +1277,7 @@ class NMIntelXeUserClient : public IOUserClient {
     int fSlot = -1;
     nm_drm_pciinfo fPci{};
     uint8_t fEuCount = (uint8_t)xe::tgl::kDefaultTglGt2EuCount;
+    uint32_t fEngineMask = xe::tgl::kDefaultTglEngineMask;
     IOLock *fLock = nullptr;
     ClientState *fState = nullptr;
     volatile uint32_t fClosed = 0;
@@ -1320,6 +1326,7 @@ bool NMIntelXeUserClient::start(IOService *provider) {
         fSlot = s;
         fPci = gSlots[s].pci;
         fEuCount = gSlots[s].eu_count;
+        fEngineMask = gSlots[s].engine_mask;
         gSlots[s].uc_refs++;
         gActiveUserClients++;
         fRegisteredGlobal = true;
@@ -1496,7 +1503,7 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
 
     switch (sel) {
     case NMX_XE_UC_SEL_DEVICE_INFO:
-        fillDeviceInfo(fPci, fEuCount, (struct nmx_xe_device_info *)outBuf);
+        fillDeviceInfo(fPci, fEuCount, fEngineMask, (struct nmx_xe_device_info *)outBuf);
         return 0;
 
     case NMX_XE_UC_SEL_BO_CREATE: {
