@@ -74,6 +74,11 @@ add_executable(test_pgtable_lrc tests/test_pgtable_lrc.cpp)
 target_include_directories(test_pgtable_lrc PRIVATE include)
 add_test(NAME pgtable_lrc COMMAND test_pgtable_lrc)
 
+# Unit tests: Stage 5B end-to-end ELSP submit, split-bank CSB wait & syncobj fence
+add_executable(test_submit_engine tests/test_submit_engine.cpp)
+target_include_directories(test_submit_engine PRIVATE include)
+add_test(NAME submit_engine COMMAND test_submit_engine)
+
 # Unit tests: nvoffload bridge fixes (subclass IMP lookup, ring reservation, resize/format guards)
 if(APPLE)
   find_library(FW_FOUNDATION Foundation REQUIRED)
