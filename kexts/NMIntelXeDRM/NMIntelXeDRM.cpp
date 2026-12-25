@@ -397,6 +397,7 @@ struct XeSlot {
     xe::core::TimelineSyncState syncStates[kMaxHandles];
     xe::core::VmIntervalTable vmTable;
     xe::core::VmIntervalTable *stagedVm;
+    xe::iosurf::BridgeTable *bridgeTable;
     xe::ring::RingBuffer<256u> dryRunRing;
 };
 
@@ -688,6 +689,7 @@ static void drainSlotLockedAndUnlock(int s, bool finalizeSlot) {
     for (int i = 0; i < kMaxBOs; i++) if (sl.bos[i].used) remaining += sl.bos[i].size_bytes;
     sl.alloc_bytes = remaining;
     sl.vmTable.clear();
+    if (sl.bridgeTable) sl.bridgeTable->clear();
     wakeAllSyncobjsLocked(gLock, sl.syncobjs);
     for (int i = 0; i < kMaxHandles; i++) {
         sl.vms[i] = {};
@@ -696,13 +698,17 @@ static void drainSlotLockedAndUnlock(int s, bool finalizeSlot) {
         sl.syncStates[i].reset(false);
     }
     xe::core::VmIntervalTable *stagedToFree = nullptr;
+    xe::iosurf::BridgeTable *bridgeToFree = nullptr;
     if (finalizeSlot && sl.gone && !hasLiveReservationLocked(sl)) {
         stagedToFree = sl.stagedVm;
         sl.stagedVm = nullptr;
+        bridgeToFree = sl.bridgeTable;
+        sl.bridgeTable = nullptr;
         sl.used = false;
     }
     IOLockUnlock(gLock);
     if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+    if (bridgeToFree) IOFree(bridgeToFree, sizeof(*bridgeToFree));
 }
 
 static int executeDryOrHwSubmit(int s, uint64_t batchGpuVa) {
@@ -734,6 +740,7 @@ static int executeDryOrHwSubmit(int s, uint64_t batchGpuVa) {
 
     SubmitHwState *deferredHw = nullptr;
     xe::core::VmIntervalTable *stagedToFree = nullptr;
+    xe::iosurf::BridgeTable *bridgeToFree = nullptr;
     IOLockLock(gLock);
     if (gSlots[s].inFlightSubmits > 0) gSlots[s].inFlightSubmits--;
     if (gSlots[s].inFlightSubmits == 0 && !gSlots[s].submitEnabled) {
@@ -745,12 +752,15 @@ static int executeDryOrHwSubmit(int s, uint64_t batchGpuVa) {
         if (gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
             stagedToFree = gSlots[s].stagedVm;
             gSlots[s].stagedVm = nullptr;
+            bridgeToFree = gSlots[s].bridgeTable;
+            gSlots[s].bridgeTable = nullptr;
             gSlots[s].used = false;
         }
     }
     IOLockUnlock(gLock);
     if (deferredHw) destroySubmitHwState(deferredHw);
     if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+    if (bridgeToFree) IOFree(bridgeToFree, sizeof(*bridgeToFree));
 
     switch (st) {
         case xe::submit::SubmitStatus::Ok:         return 0;
@@ -884,6 +894,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         bool keepMem = false;
         int retErr = 0;
         xe::core::VmIntervalTable *stagedToFree = nullptr;
+        xe::iosurf::BridgeTable *bridgeToFree = nullptr;
         IOLockLock(gLock);
         BOEntry &e = gSlots[s].bos[idx];
         bool ownsSlot = e.used && e.reserved && e.gen == myGen;
@@ -896,6 +907,8 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             if (gSlots[s].gone && gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
                 stagedToFree = gSlots[s].stagedVm;
                 gSlots[s].stagedVm = nullptr;
+                bridgeToFree = gSlots[s].bridgeTable;
+                gSlots[s].bridgeTable = nullptr;
                 gSlots[s].used = false;
             }
             retErr = !mem ? ENOMEM : ENXIO;
@@ -915,6 +928,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         IOLockUnlock(gLock);
         if (mem && !keepMem) mem->release();
         if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+        if (bridgeToFree) IOFree(bridgeToFree, sizeof(*bridgeToFree));
         return retErr;
     }
 
@@ -948,6 +962,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             (IOByteCount)req->offset, (IOByteCount)mapLen);
         bool keepMap = false;
         xe::core::VmIntervalTable *stagedToFree = nullptr;
+        xe::iosurf::BridgeTable *bridgeToFree = nullptr;
         IOLockLock(gLock);
         BOMapEntry &m = gSlots[s].maps[mapIdx];
         bool ownsMapSlot = m.used && m.reserved && m.map_gen == mapGen;
@@ -957,7 +972,9 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         if (!umap || !ownsMapSlot || !boStillAlive || gSlots[s].gone || gSlots[s].open_refs == 0) {
             if (ownsMapSlot) m = {};
             if (gSlots[s].gone && gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
-                stagedToFree = gSlots[s].stagedVm; gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
+                stagedToFree = gSlots[s].stagedVm; gSlots[s].stagedVm = nullptr;
+                bridgeToFree = gSlots[s].bridgeTable; gSlots[s].bridgeTable = nullptr;
+                gSlots[s].used = false;
             }
             err = !umap ? ENOMEM : (gSlots[s].gone ? ENXIO : ENOENT);
         } else {
@@ -968,6 +985,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         if (umap && !keepMap) umap->release();
         mem->release();
         if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+        if (bridgeToFree) IOFree(bridgeToFree, sizeof(*bridgeToFree));
         return err;
     }
 
@@ -1226,6 +1244,7 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         if (req->timeout_ns > 0) nanoseconds_to_deadline((uint64_t)req->timeout_ns, &deadline);
         int err = 0;
         xe::core::VmIntervalTable *stagedToFree = nullptr;
+        xe::iosurf::BridgeTable *bridgeToFree = nullptr;
         IOLockLock(gLock);
         if (!gSlots[s].used || gSlots[s].gone) { IOLockUnlock(gLock); return ENXIO; }
         int idx = findHandleIndexLocked(gSlots[s].syncobjs, req->handle);
@@ -1251,10 +1270,13 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         }
         if (gSlots[s].sync_waiters > 0) gSlots[s].sync_waiters--;
         if (gSlots[s].gone && gSlots[s].open_refs == 0 && !hasLiveReservationLocked(gSlots[s])) {
-            stagedToFree = gSlots[s].stagedVm; gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
+            stagedToFree = gSlots[s].stagedVm; gSlots[s].stagedVm = nullptr;
+            bridgeToFree = gSlots[s].bridgeTable; gSlots[s].bridgeTable = nullptr;
+            gSlots[s].used = false;
         }
         IOLockUnlock(gLock);
         if (stagedToFree) IOFree(stagedToFree, sizeof(*stagedToFree));
+        if (bridgeToFree) IOFree(bridgeToFree, sizeof(*bridgeToFree));
         return err;
     }
 
@@ -1317,9 +1339,18 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         int err = 0;
         IOLockLock(gLock);
         if (!gSlots[s].used || gSlots[s].gone) err = ENXIO;
-        else err = validateIosurfImportLocked(gSlots[s].bos, kMaxBOs, req, true, caller);
+        else {
+            err = validateIosurfImportLocked(gSlots[s].bos, kMaxBOs, req, true, caller);
+            if (err == 0 && req->bo_handle != 0 && gSlots[s].bridgeTable) {
+                nmx_nvmtl_vram_rec rec{};
+                int brc = gSlots[s].bridgeTable->importSurface(req, req->bo_handle, &rec);
+                if (brc == -3) err = EEXIST;
+                else if (brc == -4) err = ENOSPC;
+                else if (brc != 0) err = EINVAL;
+            }
+        }
         IOLockUnlock(gLock);
-        // Validated surface/BO metadata; actual WindowServer scanout awaits Stage 5.
+        // Validated & tracked in BridgeTable; hardware Display v12 scanout awaits Stage 6.
         return (err == 0) ? ENOTSUP : err;
     }
     case NMX_XE_IOC_IOSURF_DIRTY: {
@@ -1328,9 +1359,16 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
         int err = 0;
         IOLockLock(gLock);
         if (!gSlots[s].used || gSlots[s].gone) err = ENXIO;
-        else err = validateIosurfDirtyLocked(gSlots[s].syncobjs, req, true, caller);
+        else {
+            err = validateIosurfDirtyLocked(gSlots[s].syncobjs, req, true, caller);
+            if (err == 0 && gSlots[s].bridgeTable &&
+                gSlots[s].bridgeTable->findIndex(req->surface_id, req->plane) >= 0) {
+                uint32_t dirtyGen = 0;
+                (void)gSlots[s].bridgeTable->markDirty(req, &dirtyGen);
+            }
+        }
         IOLockUnlock(gLock);
-        // Validated dirty surface & optional syncobj; actual scanout awaits Stage 5.
+        // Validated & dirty generation recorded; hardware Display v12 flip awaits Stage 6.
         return (err == 0) ? ENOTSUP : err;
     }
 
@@ -1504,7 +1542,14 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     }
 
     auto *staged = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
-    if (!staged) { destroySubmitHwState(submitHw); IOService::stop(provider); return false; }
+    auto *bridge = (xe::iosurf::BridgeTable *)IOMallocZero(sizeof(xe::iosurf::BridgeTable));
+    if (!staged || !bridge) {
+        if (staged) IOFree(staged, sizeof(*staged));
+        if (bridge) IOFree(bridge, sizeof(*bridge));
+        destroySubmitHwState(submitHw);
+        IOService::stop(provider);
+        return false;
+    }
 
     nm_drm_pciinfo info = {};
     info.bus = pci->getBusNumber();
@@ -1519,14 +1564,17 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     char uniqueBuf[32];
     IOLockLock(gLock);
     if (__atomic_load_n(&gUnloading, __ATOMIC_SEQ_CST) != 0) {
-        IOLockUnlock(gLock); destroySubmitHwState(submitHw); IOFree(staged, sizeof(*staged)); IOService::stop(provider); return false;
+        IOLockUnlock(gLock); destroySubmitHwState(submitHw);
+        IOFree(bridge, sizeof(*bridge)); IOFree(staged, sizeof(*staged));
+        IOService::stop(provider); return false;
     }
     int s = -1;
     for (int i = 0; i < kMaxDevices; i++) if (!gSlots[i].used) { s = i; break; }
     if (s >= 0) {
         XeSlot &sl = gSlots[s];
         bzero(&sl, sizeof(sl));
-        sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes; sl.stagedVm = staged;
+        sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes;
+        sl.stagedVm = staged; sl.bridgeTable = bridge;
         sl.eu_count = probe.eu_count;
         sl.eu_count_probed = probe.eu_count_probed;
         sl.engine_mask = probe.engine_mask;
@@ -1544,6 +1592,7 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     IOLockUnlock(gLock);
     if (s < 0) {
         destroySubmitHwState(submitHw);
+        IOFree(bridge, sizeof(*bridge));
         IOFree(staged, sizeof(*staged));
         IOService::stop(provider);
         return false;
@@ -1558,10 +1607,11 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
         IOLockLock(gLock);
         gSlots[s].submitEnabled = false;
         gSlots[s].submitHw = nullptr;
-        gSlots[s].stagedVm = nullptr; gSlots[s].used = false;
+        gSlots[s].stagedVm = nullptr; gSlots[s].bridgeTable = nullptr; gSlots[s].used = false;
         if (gActiveServices > 0) gActiveServices--;
         IOLockUnlock(gLock);
         destroySubmitHwState(submitHw);
+        IOFree(bridge, sizeof(*bridge));
         IOFree(staged, sizeof(*staged)); fSlot = -1; IOService::stop(provider); return false;
     }
     IOLockLock(gLock);
@@ -1641,6 +1691,7 @@ struct ClientState {
     xe::core::TimelineSyncState syncStates[kMaxHandles];
     xe::core::VmIntervalTable vmTable;
     xe::core::VmIntervalTable *stagedVm;
+    xe::iosurf::BridgeTable *bridgeTable;
     xe::ring::RingBuffer<256u> dryRunRing;
 };
 
@@ -1714,9 +1765,13 @@ bool NMIntelXeUserClient::start(IOService *provider) {
 
     fLock = IOLockAlloc();
     fState = (ClientState *)IOMallocZero(sizeof(ClientState));
-    if (fState) fState->stagedVm = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
-    if (!fLock || !fState || !fState->stagedVm) {
+    if (fState) {
+        fState->stagedVm = (xe::core::VmIntervalTable *)IOMallocZero(sizeof(xe::core::VmIntervalTable));
+        fState->bridgeTable = (xe::iosurf::BridgeTable *)IOMallocZero(sizeof(xe::iosurf::BridgeTable));
+    }
+    if (!fLock || !fState || !fState->stagedVm || !fState->bridgeTable) {
         if (fState) {
+            if (fState->bridgeTable) IOFree(fState->bridgeTable, sizeof(*fState->bridgeTable));
             if (fState->stagedVm) IOFree(fState->stagedVm, sizeof(*fState->stagedVm));
             IOFree(fState, sizeof(ClientState));
             fState = nullptr;
@@ -1734,6 +1789,7 @@ bool NMIntelXeUserClient::start(IOService *provider) {
         return false;
     }
     fState->vmTable.clear();
+    if (fState->bridgeTable) fState->bridgeTable->clear();
     for (int i = 0; i < kMaxHandles; i++) fState->syncStates[i].reset(false);
     return true;
 }
@@ -1768,6 +1824,7 @@ void NMIntelXeUserClient::drainClientLockedAndUnlock() {
     if (fState->alloc_bytes >= freedBytes) fState->alloc_bytes -= freedBytes;
     else fState->alloc_bytes = 0;
     fState->vmTable.clear();
+    if (fState->bridgeTable) fState->bridgeTable->clear();
     for (int i = 0; i < kMaxHandles; i++) {
         fState->vms[i] = {};
         fState->queues[i] = {};
@@ -1833,6 +1890,7 @@ void NMIntelXeUserClient::free() {
         return;
     }
     if (fState) {
+        if (fState->bridgeTable) IOFree(fState->bridgeTable, sizeof(*fState->bridgeTable));
         if (fState->stagedVm) IOFree(fState->stagedVm, sizeof(*fState->stagedVm));
         IOFree(fState, sizeof(ClientState));
         fState = nullptr;
@@ -1847,12 +1905,15 @@ void NMIntelXeUserClient::free() {
             if (gSlots[fSlot].uc_refs > 0) gSlots[fSlot].uc_refs--;
             if (gSlots[fSlot].gone && gSlots[fSlot].open_refs == 0 && !hasLiveReservationLocked(gSlots[fSlot])) {
                 xe::core::VmIntervalTable *staged = gSlots[fSlot].stagedVm;
+                xe::iosurf::BridgeTable *bridge = gSlots[fSlot].bridgeTable;
                 gSlots[fSlot].stagedVm = nullptr;
+                gSlots[fSlot].bridgeTable = nullptr;
                 gSlots[fSlot].used = false;
                 if (gActiveUserClients > 0) gActiveUserClients--;
                 fRegisteredGlobal = false;
                 fSlot = -1;
                 IOLockUnlock(gLock);
+                if (bridge) IOFree(bridge, sizeof(*bridge));
                 if (staged) IOFree(staged, sizeof(*staged));
                 goto done_global;
             }
@@ -2384,7 +2445,16 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
         int err = 0;
         IOLockLock(fLock);
         if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) err = ENXIO;
-        else err = validateIosurfImportLocked(st.bos, kMaxClientBOs, req, false, zeroOwner);
+        else {
+            err = validateIosurfImportLocked(st.bos, kMaxClientBOs, req, false, zeroOwner);
+            if (err == 0 && req->bo_handle != 0 && st.bridgeTable) {
+                nmx_nvmtl_vram_rec rec{};
+                int brc = st.bridgeTable->importSurface(req, req->bo_handle, &rec);
+                if (brc == -3) err = EEXIST;
+                else if (brc == -4) err = ENOSPC;
+                else if (brc != 0) err = EINVAL;
+            }
+        }
         IOLockUnlock(fLock);
         return (err == 0) ? ENOTSUP : err;
     }
@@ -2394,7 +2464,14 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
         int err = 0;
         IOLockLock(fLock);
         if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) err = ENXIO;
-        else err = validateIosurfDirtyLocked(st.syncobjs, req, false, zeroOwner);
+        else {
+            err = validateIosurfDirtyLocked(st.syncobjs, req, false, zeroOwner);
+            if (err == 0 && st.bridgeTable &&
+                st.bridgeTable->findIndex(req->surface_id, req->plane) >= 0) {
+                uint32_t dirtyGen = 0;
+                (void)st.bridgeTable->markDirty(req, &dirtyGen);
+            }
+        }
         IOLockUnlock(fLock);
         return (err == 0) ? ENOTSUP : err;
     }
