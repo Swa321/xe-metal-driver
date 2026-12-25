@@ -52,6 +52,8 @@
 		<string>24.0.0</string>
 		<key>com.apple.kpi.mach</key>
 		<string>24.0.0</string>
+		<key>com.apple.kpi.unsupported</key>
+		<string>24.0.0</string>
 	</dict>
 </dict>
 </plist>

@@ -22,6 +22,7 @@
 #include <kern/kern_types.h>
 #include <kern/task.h>
 #include <libkern/version.h>
+#include <mach/vm_param.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
@@ -81,9 +82,47 @@ static constexpr int kMaxClientMaps = 128;
 static constexpr uint32_t kMaxUserClients = 64;  // admission cap reserved before allocating ClientState
 static constexpr int kMaxHandles = 64;
 static constexpr int kReleaseBatch = 16;   // keeps XNU kernel stack frames small (< 512 B)
-static constexpr uint64_t kDefaultSysmemBudget = 1536ull * 1024ull * 1024ull;  // 8 GB-safe ceiling
-static constexpr uint64_t kPerClientBudget = 512ull * 1024ull * 1024ull;       // per-connection / cdev-PID cap
-static constexpr uint64_t kMaxScanoutBytes = 128ull * 1024ull * 1024ull;       // contiguous wired scanout cap
+static constexpr uint64_t kMiB = 1024ull * 1024ull;
+static constexpr uint64_t kGiB = 1024ull * kMiB;
+static constexpr uint64_t kMinGlobalBudgetMiB = 512ull;
+static constexpr uint64_t kMaxGlobalBudgetMiB = 4096ull;
+static constexpr uint64_t kCloseDrainTimeoutNs = 10ull * 1000ull * 1000ull * 1000ull;  // 10 s cap
+
+// Scaled from host RAM (max_mem) in nmxe_drm_start(); defaults are 8 GiB-safe.
+static uint64_t gGlobalBudgetBytes = 1024ull * kMiB;     // 1024 MiB global (<= 10 GiB RAM)
+static uint64_t gPerClientBudgetBytes = 384ull * kMiB;   // 384 MiB per-client (<= 10 GiB RAM)
+static uint64_t gMaxScanoutBytes = 64ull * kMiB;         // 64 MiB contiguous wired scanout (<= 10 GiB RAM)
+
+static void configureBudgetsFromHostRam() {
+    uint64_t ram = max_mem;
+    if (ram == 0 || ram <= 10ull * kGiB) {
+        gGlobalBudgetBytes = 1024ull * kMiB;
+        gPerClientBudgetBytes = 384ull * kMiB;
+        gMaxScanoutBytes = 64ull * kMiB;
+    } else if (ram <= 18ull * kGiB) {
+        gGlobalBudgetBytes = 1536ull * kMiB;
+        gPerClientBudgetBytes = 512ull * kMiB;
+        gMaxScanoutBytes = 128ull * kMiB;
+    } else {
+        gGlobalBudgetBytes = 2048ull * kMiB;
+        gPerClientBudgetBytes = 768ull * kMiB;
+        gMaxScanoutBytes = 128ull * kMiB;
+    }
+
+    int64_t overrideMiB = 0;
+    if (PE_parse_boot_argn("nmxebudget", &overrideMiB, sizeof(overrideMiB))) {
+        int64_t clampedMiB = overrideMiB;
+        if (clampedMiB < (int64_t)kMinGlobalBudgetMiB) clampedMiB = (int64_t)kMinGlobalBudgetMiB;
+        if (clampedMiB > (int64_t)kMaxGlobalBudgetMiB) clampedMiB = (int64_t)kMaxGlobalBudgetMiB;
+        gGlobalBudgetBytes = (uint64_t)clampedMiB * kMiB;
+        if (gPerClientBudgetBytes > gGlobalBudgetBytes) {
+            gPerClientBudgetBytes = gGlobalBudgetBytes;
+        }
+        if (gMaxScanoutBytes > gPerClientBudgetBytes) {
+            gMaxScanoutBytes = gPerClientBudgetBytes;
+        }
+    }
+}
 
 static const char kDriverName[] = "nmx_xe";
 static const char kDriverDate[] = "20261223";
@@ -211,7 +250,7 @@ static bool reserveGlobalBytes(uint64_t bytes) {
     if (!gLock) return false;
     bool ok = false;
     IOLockLock(gLock);
-    if (gGlobalAllocBytes <= kDefaultSysmemBudget && bytes <= kDefaultSysmemBudget - gGlobalAllocBytes) {
+    if (gGlobalAllocBytes <= gGlobalBudgetBytes && bytes <= gGlobalBudgetBytes - gGlobalAllocBytes) {
         gGlobalAllocBytes += bytes;
         ok = true;
     }
@@ -333,7 +372,7 @@ static void fillDeviceInfo(const nm_drm_pciinfo &pci, struct nmx_xe_device_info 
     info->eu_count = 96;
     info->flags = 0;
     info->total_stolen_bytes = 60ull * 1024ull * 1024ull;
-    info->usable_sysmem_bytes = kDefaultSysmemBudget;
+    info->usable_sysmem_bytes = gGlobalBudgetBytes;
     info->ppgtt_size_bytes = NMX_XE_PPGTT_LIMIT;
     info->engine_mask = (1u << NMX_XE_ENGINE_RENDER) |
                         (1u << NMX_XE_ENGINE_COPY) |
@@ -524,10 +563,10 @@ static int nmx_ioctl_inner(int s, u_long cmd, caddr_t data, struct proc *p) {
             if (vmIdx < 0) { IOLockUnlock(gLock); return ENOENT; }
             if (!gSlots[s].vms[vmIdx].owner.sameAs(caller)) { IOLockUnlock(gLock); return EPERM; }
         }
-        bool overGlobal = (gGlobalAllocBytes >= kDefaultSysmemBudget) ||
-                          (reqSize > kDefaultSysmemBudget - gGlobalAllocBytes);
+        bool overGlobal = (gGlobalAllocBytes >= gGlobalBudgetBytes) ||
+                          (reqSize > gGlobalBudgetBytes - gGlobalAllocBytes);
         uint64_t clientUsed = allocBytesForClientLocked(gSlots[s], caller);
-        bool overClient = (clientUsed >= kPerClientBudget) || (reqSize > kPerClientBudget - clientUsed);
+        bool overClient = (clientUsed >= gPerClientBudgetBytes) || (reqSize > gPerClientBudgetBytes - clientUsed);
         int idx = -1;
         for (int i = 0; i < kMaxBOs; i++) if (!gSlots[s].bos[i].used) { idx = i; break; }
         uint64_t myGen = 0;
@@ -1022,7 +1061,7 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     if (s >= 0) {
         XeSlot &sl = gSlots[s];
         bzero(&sl, sizeof(sl));
-        sl.used = true; sl.pci = info; sl.budget_bytes = kDefaultSysmemBudget; sl.stagedVm = staged;
+        sl.used = true; sl.pci = info; sl.budget_bytes = gGlobalBudgetBytes; sl.stagedVm = staged;
         sl.vmTable.clear();
         for (int i = 0; i < kMaxHandles; i++) sl.syncStates[i].reset(false);
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u", info.domain, info.bus, info.dev, info.func);
@@ -1049,7 +1088,7 @@ bool NMIntelXeDRMDevice::start(IOService *provider) {
     IOLockUnlock(gLock);
     NMXE_LOG("attached %04x:%04x (%s) -> /dev/dri/card%d, /dev/dri/renderD%d + IOUserClient (budget=%llu MiB)",
              info.vendor_id, info.device_id, uniqueBuf, s, kRenderMinorBase + s,
-             (unsigned long long)(kDefaultSysmemBudget / (1024ull * 1024ull)));
+             (unsigned long long)(gGlobalBudgetBytes / kMiB));
     registerService();
     return true;
 }
@@ -1106,9 +1145,12 @@ class NMIntelXeUserClient : public IOUserClient {
     ClientState *fState = nullptr;
     volatile uint32_t fClosed = 0;
     uint32_t fInFlight = 0;
+    bool fDraining = false;
+    bool fDrained = false;
+    bool fDrainTimedOut = false;
 
     void drainClientLockedAndUnlock();
-    void closeAndDrain();
+    bool closeAndDrain();
     int dispatchSelector(uint32_t sel, const void *inBuf, void *outBuf);
 public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
@@ -1222,31 +1264,60 @@ void NMIntelXeUserClient::drainClientLockedAndUnlock() {
     releaseGlobalBytes(freedBytes);
 }
 
-void NMIntelXeUserClient::closeAndDrain() {
+bool NMIntelXeUserClient::closeAndDrain() {
     __atomic_store_n(&fClosed, 1u, __ATOMIC_SEQ_CST);
-    if (fLock && fState) {
-        IOLockLock(fLock);
-        wakeAllSyncobjsLocked(fLock, fState->syncobjs);
-        while (fInFlight > 0) {
-            IOLockSleep(fLock, &fInFlight, THREAD_UNINT);
+    if (!fLock || !fState) return true;
+
+    uint64_t deadline = 0;
+    nanoseconds_to_deadline(kCloseDrainTimeoutNs, &deadline);
+
+    IOLockLock(fLock);
+    wakeAllSyncobjsLocked(fLock, fState->syncobjs);
+    while (fInFlight > 0 || (fDraining && !fDrained)) {
+        int wr = IOLockSleepDeadline(fLock, &fInFlight, deadline, THREAD_UNINT);
+        if (wr == THREAD_TIMED_OUT && (fInFlight > 0 || (fDraining && !fDrained))) {
+            fDrainTimedOut = true;
+            uint32_t remaining = fInFlight;
+            bool stillDraining = fDraining;
+            IOLockUnlock(fLock);
+            NMXE_LOG("WARNING: closeAndDrain timed out after 10s (fInFlight=%u, draining=%u); deferring teardown",
+                     remaining, (unsigned)stillDraining);
+            return false;
         }
-        drainClientLockedAndUnlock();
     }
+    if (!fDrained) {
+        fDraining = true;
+        drainClientLockedAndUnlock();
+        IOLockLock(fLock);
+        fDraining = false;
+        fDrained = true;
+        fDrainTimedOut = false;
+        IOLockWakeup(fLock, &fInFlight, false);
+        IOLockUnlock(fLock);
+    } else {
+        IOLockUnlock(fLock);
+    }
+    return true;
 }
 
 IOReturn NMIntelXeUserClient::clientClose() {
-    closeAndDrain();
+    (void)closeAndDrain();
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
 
 void NMIntelXeUserClient::stop(IOService *provider) {
-    closeAndDrain();
+    (void)closeAndDrain();
     IOUserClient::stop(provider);
 }
 
 void NMIntelXeUserClient::free() {
-    closeAndDrain();
+    if (!closeAndDrain()) {
+        // Belt-and-suspenders guard (unreachable while externalMethod holds retain/release).
+        // Never call IOUserClient::free() while fInFlight > 0 or teardown is still active.
+        NMXE_LOG("WARNING: free() skipping IOUserClient::free() to prevent UAF on active thread");
+        return;
+    }
     if (fState) {
         if (fState->stagedVm) IOFree(fState->stagedVm, sizeof(*fState->stagedVm));
         IOFree(fState, sizeof(ClientState));
@@ -1301,27 +1372,38 @@ int NMIntelXeUserClient::dispatchSelector(uint32_t sel, const void *inBuf, void 
         if (nmx_xe_validate_bo_create(&req) != 0) return EINVAL;
         if (req.flags & NMX_XE_BO_FLAG_SCANOUT) {
             if (!fPrivileged) return EPERM;
-            if (req.size_bytes > kMaxScanoutBytes) return EINVAL;
+            if (req.size_bytes > gMaxScanoutBytes) return EINVAL;
         }
         const uint64_t reqSize = req.size_bytes;
 
+        // Reserve global budget before taking fLock to maintain strict lock order (never fLock -> gLock).
+        if (!reserveGlobalBytes(reqSize)) return ENOMEM;
+
         IOLockLock(fLock);
-        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) { IOLockUnlock(fLock); return ENXIO; }
-        if (req.vm_id != 0 && findHandleIndexLocked(st.vms, req.vm_id) < 0) {
-            IOLockUnlock(fLock); return ENOENT;
+        if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0) {
+            IOLockUnlock(fLock);
+            releaseGlobalBytes(reqSize);
+            return ENXIO;
         }
-        bool overClient = (st.alloc_bytes >= kPerClientBudget) || (reqSize > kPerClientBudget - st.alloc_bytes);
+        if (req.vm_id != 0 && findHandleIndexLocked(st.vms, req.vm_id) < 0) {
+            IOLockUnlock(fLock);
+            releaseGlobalBytes(reqSize);
+            return ENOENT;
+        }
+        bool overClient = (st.alloc_bytes >= gPerClientBudgetBytes) || (reqSize > gPerClientBudgetBytes - st.alloc_bytes);
         int idx = -1;
         for (int i = 0; i < kMaxClientBOs; i++) if (!st.bos[i].used) { idx = i; break; }
         uint64_t myGen = 0;
         if (idx >= 0 && !overClient) {
-            if (!reserveGlobalBytes(reqSize)) { IOLockUnlock(fLock); return ENOMEM; }
             myGen = nextGenGlobal();
             st.bos[idx] = { true, true, 0, req.flags, req.vm_id, zeroOwner, myGen, reqSize, nullptr };
             st.alloc_bytes += reqSize;
         }
         IOLockUnlock(fLock);
-        if (idx < 0 || overClient) return ENOMEM;
+        if (idx < 0 || overClient) {
+            releaseGlobalBytes(reqSize);
+            return ENOMEM;
+        }
 
         IOOptionBits opts = kIODirectionInOut | kIOMemoryPageable | cacheModeForBO(req.flags);
         if (req.flags & NMX_XE_BO_FLAG_SCANOUT) {
@@ -1743,9 +1825,14 @@ IOReturn NMIntelXeUserClient::externalMethod(uint32_t selector, IOExternalMethod
         return kIOReturnBadArgument;
     }
 
+    // Hold an OSObject retain for the duration of dispatch so free() cannot run
+    // out from under this thread even if closeAndDrain() hits its 10s deadline.
+    retain();
+
     IOLockLock(fLock);
     if (__atomic_load_n(&fClosed, __ATOMIC_SEQ_CST) != 0 || isInactive()) {
         IOLockUnlock(fLock);
+        release();
         return kIOReturnNotAttached;
     }
     fInFlight++;
@@ -1759,13 +1846,20 @@ IOReturn NMIntelXeUserClient::externalMethod(uint32_t selector, IOExternalMethod
         IOLockWakeup(fLock, &fInFlight, false);
     }
     IOLockUnlock(fLock);
+    release();
     return errnoToIORet(err);
 }
 
 extern "C" kern_return_t nmxe_drm_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
+    configureBudgetsFromHostRam();
     gLock = IOLockAlloc();
     if (!gLock) return KERN_FAILURE;
+    NMXE_LOG("budgets configured for %llu MiB host RAM: global=%llu MiB per_client=%llu MiB scanout=%llu MiB",
+             (unsigned long long)(max_mem / kMiB),
+             (unsigned long long)(gGlobalBudgetBytes / kMiB),
+             (unsigned long long)(gPerClientBudgetBytes / kMiB),
+             (unsigned long long)(gMaxScanoutBytes / kMiB));
     __atomic_store_n(&gUnloading, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gInFlight, 0u, __ATOMIC_SEQ_CST);
     gActiveServices = 0;
